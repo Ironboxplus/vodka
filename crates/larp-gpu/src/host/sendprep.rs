@@ -25,9 +25,8 @@ const REPORT: u8 = 1;
 const LIVE: u8 = 2;
 
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
-/// Defaults to 256 on <=12T CPUs and 96 on >12T CPUs so medium-heavy multi-list
-/// calls early-submit Group 0 to the GPU while the CPU prepares Group 1+
-/// (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
+/// Defaults to 512 on <=12T CPUs and 384 on >12T CPUs to avoid over-splitting
+/// into 10+ submits/frame while CPU-bound (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
 fn min_weight() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
@@ -36,7 +35,7 @@ fn min_weight() -> u64 {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| {
                 let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
-                if logical <= 12 { 256 } else { 96 }
+                if logical <= 12 { 512 } else { 384 }
             })
     })
 }
