@@ -1559,7 +1559,7 @@ mod tests {
                 let _ = s.op(body, "waveActiveBallot", Attr::ReadOnly, u4, 116, &[t]);
                 s.flags |= super::flags::WAVE_OPS;
             }
-            let zero_f = s.m.f32(0.0);
+            let zero_f = s.m.f32(0);
             let zero_i8 = s.m.i8(0);
             s.op(body, "storeVertexOutput.f32", Attr::NoUnwind, voidt, 171, &[zero, zero, zero_i8, zero_f, tid]);
             s.m.terminate(body, Term::Ret);
