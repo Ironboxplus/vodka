@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 30] = [
+const RUNTIME_ONLY: [&str; 60] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -78,11 +78,44 @@ const RUNTIME_ONLY: [&str; 30] = [
     "LARP_WEATHER_FIX",
     "LARP_VSYNC",
     "LARP_TEARING",
+    "LARP_NO_TEARING",
     "LARP_MOUSE_RAW_THREAD",
     "LARP_INCREMENTAL_CACHE",
     "LARP_PREWARM_MODE",
     "LARP_RECOMPILE_TARGETS",
     "LARP_KEEP_SRV_LAYOUT",
+    // Pure runtime / launcher switches that never alter DXIL or D3D12 PSO blobs:
+    // keeping them out of `env_identity` ensures `vodka prewarm`, CLI `vodka run`,
+    // and `vodka-launcher.exe` share 100% of cached manifests & incremental indexes.
+    "LARP_CACHE_DIR",
+    "LARP_DATA_DIR",
+    "LARP_GAME_DIR",
+    "LARP_DLSS_PATH",
+    "LARP_DLSS_PRESET",
+    "LARP_DLSS_INT8",
+    "LARP_DLSS_INT8_DIR",
+    "LARP_STREAMLINE_DIR",
+    "LARP_MFG_UNLOCKER",
+    "LARP_FSR_PATH",
+    "LARP_XESS_PATH",
+    "LARP_XESS_FG",
+    "LARP_MNK_BINDINGS",
+    "LARP_OVERLAY_THEME",
+    "LARP_RESOLUTION",
+    "LARP_FRAME_RATE",
+    "LARP_RT",
+    "LARP_SUBRENDER_WORKERS",
+    "LARP_LAZY_PIPELINES",
+    "LARP_PERF_OVERLAY",
+    "LARP_ULTRAWIDE",
+    "LARP_OWNED",
+    "LARP_ASYNC_COMPUTE",
+    "LARP_DS_TRIGGERS",
+    "LARP_DS_HAPTICS",
+    "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_LIGHTBAR",
+    "LARP_DSTORAGE_CACHE_GB",
+    "LARP_UPSCALER_SCALE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];

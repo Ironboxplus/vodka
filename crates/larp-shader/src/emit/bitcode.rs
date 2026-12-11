@@ -1465,16 +1465,6 @@ impl Module {
         w.finish()
     }
 
-    fn int_value(&self, v: V) -> Option<i64> {
-        match v {
-            V::Const(c) => match self.consts[c as usize].1 {
-                Const::Int(n) => Some(n),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
     /// Waves of 32 (`Shader::try_fold_mesh_wave32`): folds a `32 * passes`-thread mesh shader
     /// (with no LDS, barriers, memory stores, or cross-wave ops) into a single Wave32 group
     /// looping `passes` times (`iter = 0..passes`, `flat = lane + (iter << 5)`).
@@ -1623,6 +1613,7 @@ impl Module {
         let arg_hoisted = |v: V| match v {
             V::Const(_) => true,
             V::Inst(dep) => hoisted_set.contains(&dep),
+            _ => false,
         };
         if !arg_hoisted(v_arg) || !arg_hoisted(p_arg) {
             return false;
