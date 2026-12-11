@@ -420,6 +420,9 @@ struct Call {
     run_ends: Vec<usize>,
     /// Live: the group being submitted.
     group: usize,
+    /// Live: true once at least one non-empty group actually ran `Host::submit`
+    /// in this split call (guards `is_continuation()` if Group 0 was empty).
+    ran_group: bool,
     /// The last group sent, and the fence value behind it.
     last_sent: Option<(usize, u64)>,
     /// Live: when each group was sent.
@@ -485,6 +488,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
                     summaries: Vec::new(),
                     run_ends,
                     group: 0,
+                    ran_group: false,
                     last_sent: None,
                     sends: Vec::new(),
                     begun: None,
@@ -504,6 +508,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             summaries: plan.summaries,
             run_ends: Vec::new(),
             group: 0,
+            ran_group: false,
             last_sent: None,
             sends: Vec::new(),
             begun: None,
@@ -532,15 +537,15 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     true
 }
 
-/// True while `Host::submit` is preparing continuation group `g > 0` of a live
-/// `sendprep` split under the same held submission lock: per-call housekeeping
-/// (`sweep`, `slotfree::send`, `mips::submission`, `texevents::lingered`) already
-/// ran for group `0` microseconds earlier and does not need to repeat.
+/// True while `Host::submit` is preparing a continuation group of a live
+/// `sendprep` split under the same held submission lock after an earlier
+/// non-empty group already ran per-call housekeeping (`sweep`, `slotfree::send`,
+/// `mips::submission`, `texevents::lingered`).
 pub(super) fn is_continuation() -> bool {
     if mode() != LIVE {
         return false;
     }
-    CALL.with(|c| c.borrow().as_ref().is_some_and(|call| call.mode == LIVE && call.group > 0))
+    CALL.with(|c| c.borrow().as_ref().is_some_and(|call| call.mode == LIVE && call.ran_group))
 }
 
 /// `Host::submit`, on entry.
@@ -624,6 +629,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
             return;
         }
         // Live: in order, above the group before.
+        call.ran_group = true;
         let g = call.group;
         if let Some((before, value)) = call.last_sent
             && (g <= before || *fence <= value)

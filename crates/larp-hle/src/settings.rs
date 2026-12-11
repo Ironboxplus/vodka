@@ -297,13 +297,12 @@ fn ours_status(target: Target) -> String {
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
-        Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
+        Target::TextureDetail | Target::TextureAuto => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::Hdr => larp_gpu::hdr::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::FirstPerson
-        | Target::TextureAuto
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::Field { .. }

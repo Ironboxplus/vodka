@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 87] = [
+const RUNTIME_ONLY: [&str; 126] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -141,6 +141,47 @@ const RUNTIME_ONLY: [&str; 87] = [
     "LARP_HEAP_SCATTER",
     "LARP_HEAP_SCATTER_MIN",
     "LARP_COALESCE_SENDS",
+    "LARP_MEM_LOG",
+    "LARP_SWEEP",
+    "LARP_BURY_LAG",
+    "LARP_OPT_FENCE_WAIT",
+    "LARP_OPT_RELEASE_HELD",
+    "LARP_OPT_VIEW_MIRROR",
+    "LARP_ALIAS_DIRECT",
+    "LARP_ALIAS_POOL_DUMP",
+    "LARP_HEAP_COALESCE",
+    "LARP_HEAP_GAP",
+    "LARP_TEX_BLOCK_MB",
+    "LARP_DEFER_LISTS",
+    "LARP_CARD_WAIT",
+    "LARP_CARD_WAIT_BOUND_S",
+    "LARP_DSTORAGE_WORKERS",
+    "LARP_EPOCH_SHIFT",
+    "LARP_VIEW_STRIPES",
+    "LARP_DIRTY_4K",
+    "LARP_MMCSS_RELAY",
+    "LARP_DRIVER_CACHE_TRIM",
+    "LARP_ARENA_KEEP",
+    "LARP_GPU_TIMING",
+    "LARP_MODS_DIR",
+    // User-facing title/display/upscaler/FG/Reflex settings env overrides:
+    // never alter DXIL or D3D12 PSO blobs.
+    "LARP_DISPLAY_MODE",
+    "LARP_HDR",
+    "LARP_HDR_PAPER_WHITE",
+    "LARP_HDR_MAX_NITS",
+    "LARP_UPSCALER",
+    "LARP_SHARPENING",
+    "LARP_SHARPENER",
+    "LARP_RR",
+    "LARP_FRAME_GENERATION",
+    "LARP_FRAME_GENERATOR",
+    "LARP_REFLEX",
+    "LARP_FIRST_PERSON",
+    "LARP_AIM_VIGNETTE",
+    "LARP_DRAW_SCALE",
+    "LARP_CROWD_DENSITY",
+    "LARP_TRAFFIC_DENSITY",
     // Post-processing strip toggles are hashed via `shader_cache::postfx_asked()`
     // inside `translation_settings()` (covering both `settings.ini` and env vars).
     "LARP_DEPTH_OF_FIELD",

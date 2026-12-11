@@ -321,7 +321,7 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 /// had ended, and each held its target, and through it the whole heap the
 /// alias pool's host copies shared (`crate::poolheap`): 1.2 to 1.5 GB more
 /// at every change, for the run.
-pub(crate) fn unmake_showing(resources: &std::collections::HashSet<usize>) -> u32 {
+pub(crate) fn unmake_showing(heap_id: u64, resources: &std::collections::HashSet<usize>) -> u32 {
     if resources.is_empty() {
         return 0;
     }
@@ -331,7 +331,7 @@ pub(crate) fn unmake_showing(resources: &std::collections::HashSet<usize>) -> u3
         // SAFETY: registered heaps are live (removed when dropped, which
         // takes the lock held here).
         if let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get() {
-            n += host.unmake_showing(resources);
+            n += host.unmake_showing(heap_id, resources);
         }
     }
     n

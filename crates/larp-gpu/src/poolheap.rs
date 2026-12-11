@@ -208,9 +208,10 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
 }
 
 /// A heap a frame reset left behind ([`left_behind`]), until the host
-/// destroys it.
+/// destroys it. Identified by unique monotonic `heap_id` (not raw COM pointer)
+/// so COM address reuse cannot ABA-match a newly created heap.
 struct Left {
-    heap: usize,
+    heap_id: u64,
     at: std::time::Instant,
     /// The last submission started when it was left behind, and how many
     /// of [`LET_GO_AFTER`] were done.
@@ -220,13 +221,25 @@ struct Left {
 
 static LEFT: Mutex<Vec<Left>> = Mutex::new(Vec::new());
 /// The host copies placed in a layout's heap that the host has not
-/// destroyed, by a number each: the heap and the copy, by address (keys
-/// only: neither is read through).
-static ALIVE: Mutex<Option<HashMap<u64, (usize, usize)>>> = Mutex::new(None);
-/// The layouts' heaps the host has not destroyed, by a number each: the
-/// address and the bytes.
-static HEAPS_ALIVE: Mutex<Option<HashMap<u64, (usize, u64)>>> = Mutex::new(None);
-static NEXT: AtomicU64 = AtomicU64::new(0);
+/// destroyed, by a number each: `(heap_id, resource_raw)` (keys only: never
+/// dereferenced).
+static ALIVE: Mutex<Option<HashMap<u64, (u64, usize)>>> = Mutex::new(None);
+/// The layouts' heaps the host has not destroyed: by unique `heap_id` -> `(raw, bytes)`,
+/// plus a reverse lookup `raw -> heap_id` for live heaps so `track()` only tracks
+/// alias-pool heaps (ignoring `ownedslab` heaps that reuse `poolheap::hold`).
+static HEAPS_ALIVE: Mutex<Option<(HashMap<u64, (usize, u64)>, HashMap<usize, u64>)>> = Mutex::new(None);
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+/// True if a live tracked copy with COM address `raw` still belongs to alias-pool
+/// heap `heap_id`. Called by `HostHeap::unmake_showing` while holding `kept[index]`'s
+/// lock (so `raw` cannot die or be recycled during this check), closing raw-pointer ABA.
+pub(crate) fn still_alive_on_heap(heap_id: u64, raw: usize) -> bool {
+    ALIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|a| a.values().any(|&(hid, r)| hid == heap_id && r == raw))
+}
 
 /// When the host slots that still show a host copy in a heap left behind
 /// are made null ([`let_go`]), in seconds after: once the lists recorded
@@ -256,7 +269,7 @@ pub(crate) fn second() {
         return;
     }
     let finished = crate::host::finished();
-    let due: Vec<(usize, u64)> = {
+    let due: Vec<(u64, u64)> = {
         let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
         let mut due = Vec::new();
         for l in left.iter_mut() {
@@ -265,23 +278,25 @@ pub(crate) fn second() {
                 && finished >= l.started
             {
                 l.let_go += 1;
-                due.push((l.heap, after));
+                due.push((l.heap_id, after));
             }
         }
         due
     };
-    for (heap, after) in due {
+    for (heap_id, after) in due {
         // Collected and the lock let go first: a copy that goes below takes
-        // itself out of `ALIVE` (`Tracked::release`).
+        // itself out of `ALIVE` (`Tracked::release`). `HostHeap::unmake_showing`
+        // re-verifies each candidate via `still_alive_on_heap(heap_id, raw)`
+        // while holding `kept[index]` to prevent COM pointer reuse ABA.
         let resources: std::collections::HashSet<usize> = ALIVE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map_or_else(Default::default, |a| a.values().filter(|k| k.0 == heap).map(|k| k.1).collect());
+            .map_or_else(Default::default, |a| a.values().filter(|k| k.0 == heap_id).map(|k| k.1).collect());
         if resources.is_empty() {
             continue;
         }
-        let slots = crate::descriptor::unmake_showing(&resources);
+        let slots = crate::descriptor::unmake_showing(heap_id, &resources);
         if slots > 0 {
             tracing::info!(
                 "alias pool: {after} s after the title placed the pool anew a heap left behind still held {} host copies: {slots} \
@@ -346,11 +361,19 @@ impl Tracked {
             // SAFETY: the last reference: made by `Box::into_raw` in `attach`.
             let tracked = unsafe { Box::from_raw(this.cast::<Tracked>()) };
             if tracked.heap {
-                let gone = HEAPS_ALIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|h| h.remove(&tracked.id));
-                if let Some((heap, bytes)) = gone {
+                let gone = HEAPS_ALIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|(by_id, by_ptr)| {
+                    let removed = by_id.remove(&tracked.id);
+                    if let Some((raw, _)) = removed
+                        && by_ptr.get(&raw) == Some(&tracked.id)
+                    {
+                        by_ptr.remove(&raw);
+                    }
+                    removed
+                });
+                if let Some((_raw, bytes)) = gone {
                     let was_left = {
                         let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
-                        left.iter().position(|l| l.heap == heap).map(|i| left.swap_remove(i))
+                        left.iter().position(|l| l.heap_id == tracked.id).map(|i| left.swap_remove(i))
                     };
                     if let Some(l) = was_left {
                         tracing::info!(
@@ -368,8 +391,9 @@ impl Tracked {
     }
 }
 
-/// Gives `object` a [`Tracked`] of number `id` as private data.
-fn attach(object: &ID3D12Object, id: u64, heap: bool) {
+/// Gives `object` a [`Tracked`] of number `id` as private data. Returns `true`
+/// if attachment succeeded.
+fn attach(object: &ID3D12Object, id: u64, heap: bool) -> bool {
     // {5C1A7D0E-93B4-4F2A-8D61-2E7B40C9A3F5}
     const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x5c1a7d0e_93b4_4f2a_8d61_2e7b40c9a3f5);
     let tracked = Box::into_raw(Box::new(Tracked { methods: &TRACKED, refs: std::sync::atomic::AtomicU32::new(1), id, heap }));
@@ -379,30 +403,47 @@ fn attach(object: &ID3D12Object, id: u64, heap: bool) {
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own and releases it when it destroys the object. On a refusal
     // `unknown` goes here and takes the entry out again.
-    let _ = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) };
+    unsafe { object.SetPrivateDataInterface(&KEY, &unknown) }.is_ok()
 }
 
 /// `resource`, a host copy placed in `heap`, is in [`ALIVE`] until the host
-/// destroys it.
+/// destroys it — only when `heap` is a tracked alias-pool heap (ignoring
+/// `ownedslab` heaps that reuse `poolheap::hold`).
 fn track(resource: &ID3D12Resource, heap: &ID3D12Heap) {
+    let Some(heap_id) = HEAPS_ALIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|(_, by_ptr)| by_ptr.get(&(heap.as_raw() as usize)).copied())
+    else {
+        return;
+    };
+    let Ok(object) = resource.cast::<ID3D12Object>() else {
+        return;
+    };
     let id = NEXT.fetch_add(1, Relaxed);
     ALIVE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
-        .insert(id, (heap.as_raw() as usize, resource.as_raw() as usize));
-    if let Ok(object) = resource.cast::<ID3D12Object>() {
-        attach(&object, id, false);
-    }
+        .insert(id, (heap_id, resource.as_raw() as usize));
+    let _ = attach(&object, id, false);
 }
 
 /// `heap`, a layout's, is in [`HEAPS_ALIVE`] until the host destroys it.
 fn track_heap(heap: &ID3D12Heap, bytes: u64) {
+    let Ok(object) = heap.cast::<ID3D12Object>() else {
+        return;
+    };
     let id = NEXT.fetch_add(1, Relaxed);
-    HEAPS_ALIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, (heap.as_raw() as usize, bytes));
-    if let Ok(object) = heap.cast::<ID3D12Object>() {
-        attach(&object, id, true);
+    let raw = heap.as_raw() as usize;
+    {
+        let mut g = HEAPS_ALIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let (by_id, by_ptr) = g.get_or_insert_with(|| (HashMap::new(), HashMap::new()));
+        by_id.insert(id, (raw, bytes));
+        by_ptr.insert(raw, id);
     }
+    let _ = attach(&object, id, true);
 }
 
 /// The heaps of `layouts`, which the title's frame reset left behind (a
@@ -437,7 +478,14 @@ fn left_behind(layouts: &[Layout]) {
                 lowered += 1;
             }
         }
-        LEFT.lock().unwrap_or_else(|e| e.into_inner()).push(Left { heap: heap.as_raw() as usize, at, started, let_go: 0 });
+        if let Some(heap_id) = HEAPS_ALIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|(_, by_ptr)| by_ptr.get(&(heap.as_raw() as usize)).copied())
+        {
+            LEFT.lock().unwrap_or_else(|e| e.into_inner()).push(Left { heap_id, at, started, let_go: 0 });
+        }
     }
     tracing::info!(
         "alias pool: the title placed the pool anew: {} heap(s) of the layout before, {} MB, stay until the last host copy in them \
@@ -852,7 +900,19 @@ fn may_overlap(
 fn common_bytes(spans: &[&[([usize; 2], usize, usize)]]) -> Vec<Vec<u64>> {
     let mut on_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
     for (i, s) in spans.iter().enumerate() {
-        for &(page, lo, hi) in s.iter() {
+        // Canonicalize each member's spans per page (merging overlapping or
+        // duplicate mappings of the same physical page) so `common_bytes`
+        // cannot double-count a page mapped twice by one member.
+        let mut v: Vec<([usize; 2], usize, usize)> = s.iter().copied().filter(|&(_, lo, hi)| hi > lo).collect();
+        v.sort_unstable();
+        let mut merged: Vec<([usize; 2], usize, usize)> = Vec::with_capacity(v.len());
+        for (page, lo, hi) in v {
+            match merged.last_mut() {
+                Some(last) if last.0 == page && lo <= last.2 => last.2 = last.2.max(hi),
+                _ => merged.push((page, lo, hi)),
+            }
+        }
+        for (page, lo, hi) in merged {
             on_page.entry(page).or_default().push((i, lo, hi));
         }
     }

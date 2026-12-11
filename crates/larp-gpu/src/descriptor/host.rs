@@ -1347,11 +1347,17 @@ impl HostHeap {
     /// does, and lets the resource go: for host copies of objects the title
     /// ended whose slots it neither freed nor wrote again
     /// (`crate::poolheap` `second`). How many slots.
-    pub(crate) fn unmake_showing(&self, resources: &std::collections::HashSet<usize>) -> u32 {
+    pub(crate) fn unmake_showing(&self, heap_id: u64, resources: &std::collections::HashSet<usize>) -> u32 {
         use windows::core::Interface;
+        if self.sampler {
+            return 0;
+        }
         let shows = |index: u32| {
             self.kept.get(index as usize).is_some_and(|k| {
-                k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| resources.contains(&(kept.as_raw() as usize)))
+                k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| {
+                    let raw = kept.as_raw() as usize;
+                    resources.contains(&raw) && crate::poolheap::still_alive_on_heap(heap_id, raw)
+                })
             })
         };
         let mut n = 0;
@@ -1369,6 +1375,7 @@ impl HostHeap {
                 // Made from no record, and still holding: a plain null.
                 null_view(self.cpu(index));
                 self.set_shift(index, 0);
+                self.note_buffer(index, None);
                 self.keep(index, None);
             } else {
                 self.unmake(&mut made, index);
@@ -1422,6 +1429,7 @@ impl HostHeap {
             }
         };
         self.set_shift(index, 0);
+        self.note_buffer(index, None);
         self.keep(index, stand_in);
     }
 

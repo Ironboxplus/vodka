@@ -203,6 +203,12 @@ static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::A
 /// The player's texture detail: `levels` below the title's choice.
 pub fn ask_texture_drop(levels: u32) {
     let levels = levels.min(MOST_TEXTURE_DROP);
+    let _g = GOVERN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let max_shed = u64::from(MOST_TEXTURE_DROP).saturating_sub(u64::from(levels));
+    let cur_shed = SHED.load(Relaxed);
+    if cur_shed > max_shed {
+        SHED.store(max_shed, Relaxed);
+    }
     if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
         tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
     }
@@ -232,9 +238,18 @@ static SHED_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// levels off the streamed textures by itself while the card's memory is
 /// past its budget ([`govern`]). Turned off, what it took off comes back.
 pub fn ask_shed(on: bool) {
-    SHED_ASKED.store(on, Relaxed);
+    let mut g = GOVERN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    SHED_ASKED.store(on, std::sync::atomic::Ordering::Release);
     if !on {
         SHED.store(0, Relaxed);
+        // Reset hysteresis/lock state while preserving `g.base` so a future
+        // re-enable starts cleanly without stale relapse locks or timers.
+        g.over_since = None;
+        g.under_since = None;
+        g.stepped = None;
+        g.restored = None;
+        g.locked = false;
+        g.said_none_left = false;
     }
 }
 
@@ -297,16 +312,18 @@ fn past_budget(f: Figures, spilled: u64) -> bool {
 /// spare, once; a spill soon after that keeps the rest for the run. Only
 /// where the player asked for it ([`ask_shed`]).
 pub(crate) fn govern(groups: Option<[[u64; 4]; 2]>) {
-    if !SHED_ASKED.load(Relaxed) {
-        return;
-    }
     let Some([own, shared]) = groups else { return };
-    let asked = ASKED.load(Relaxed);
-    let f = Figures { budget: if asked == 0 { own[0] } else { own[0].min(asked) }, system: own[0], used: own[1] };
     let named = crate::hostmem::now().total(crate::hostmem::Place::Pc);
     let unnamed = shared[1].saturating_sub(named);
     let mut g = GOVERN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Keep tracking baseline shared-memory usage even while `texture_auto` is
+    // off so enabling it live during an active VRAM spill sees the real spill.
     g.base = g.base.min(unnamed);
+    if !SHED_ASKED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let asked = ASKED.load(Relaxed);
+    let f = Figures { budget: if asked == 0 { own[0] } else { own[0].min(asked) }, system: own[0], used: own[1] };
     let spilled = unnamed - g.base;
     let now = Instant::now();
     let mb = |b: u64| b >> 20;
@@ -330,7 +347,7 @@ pub(crate) fn govern(groups: Option<[[u64; 4]; 2]>) {
             return;
         }
         let (player, shed) = (TEXTURE_DROP.load(Relaxed), SHED.load(Relaxed));
-        if player + shed < u64::from(MOST_TEXTURE_DROP) {
+        if player.saturating_add(shed) < u64::from(MOST_TEXTURE_DROP) {
             SHED.store(shed + 1, Relaxed);
             g.stepped = Some(now);
             tracing::warn!(
@@ -362,13 +379,14 @@ pub(crate) fn govern(groups: Option<[[u64; 4]; 2]>) {
             mb(spilled)
         );
     }
-    if SHED.load(Relaxed) == 0 || g.locked || f.used + RESTORE_ROOM > f.target() || spilled > SPILL_LEAST / 2 {
+    let cur_shed = SHED.load(Relaxed);
+    if cur_shed == 0 || g.locked || f.used + RESTORE_ROOM > f.target() || spilled > SPILL_LEAST / 2 {
         g.under_since = None;
         return;
     }
     let since = *g.under_since.get_or_insert(now);
     if now.duration_since(since) >= UNDER_FOR {
-        let shed = SHED.load(Relaxed) - 1;
+        let shed = cur_shed.saturating_sub(1);
         SHED.store(shed, Relaxed);
         (g.restored, g.under_since) = (Some(now), None);
         tracing::info!(
@@ -473,13 +491,30 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
-/// Parses `LARP_ALIAS_SHARE` using shared switch words (case-insensitive,
+/// Parses `LARP_ALIAS_SHARE` using standard switch words (case-insensitive,
 /// surrounding whitespace ignored; `larpcity/larp#5653`).
 fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
-    match larp_core::switch::word_in("LARP_ALIAS_SHARE", value, &["1", "true", "on", "yes", "0", "false", "off", "no"]) {
-        Some("1" | "true" | "on" | "yes") => Some(true),
-        Some("0" | "false" | "off" | "no") => Some(false),
-        _ => None,
+    let raw = value?;
+    let trimmed = raw.to_string_lossy();
+    let word = trimmed.trim();
+    if word.is_empty() {
+        return None;
+    }
+    if word.eq_ignore_ascii_case("1")
+        || word.eq_ignore_ascii_case("true")
+        || word.eq_ignore_ascii_case("on")
+        || word.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if word.eq_ignore_ascii_case("0")
+        || word.eq_ignore_ascii_case("false")
+        || word.eq_ignore_ascii_case("off")
+        || word.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        tracing::warn!(value = %word, "LARP_ALIAS_SHARE: unrecognized switch word; using automatic VRAM rule");
+        None
     }
 }
 
