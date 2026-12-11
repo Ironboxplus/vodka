@@ -535,11 +535,24 @@ fn translate(
     if let Some(cell) = builder_spilled {
         let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
     }
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
+    let (host, variant) = if quad_masked {
+        (
+            crate::shader_cache::host_shader_quad_masked(container)?,
+            incremental::VARIANT_QUAD_MASKED,
+        )
     } else {
-        crate::shader_cache::host_shader(container)?
+        (
+            crate::shader_cache::host_shader(container)?,
+            incremental::VARIANT_NORMAL,
+        )
     };
+    incremental::note_shader_translated(
+        incremental::container_hash64(container),
+        variant,
+        container,
+        &host,
+        &programs,
+    );
     Ok(native_half(host, programs))
 }
 
@@ -1029,6 +1042,7 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 mod created;
 pub(crate) mod host;
+pub(crate) mod incremental;
 pub(crate) mod samplers;
 mod make;
 mod manifest;
@@ -1074,6 +1088,11 @@ pub fn holding_input() -> bool {
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
+}
+
+/// Offline incremental precompilation (`vodka prewarm [--all]`).
+pub fn prewarm_offline(all: bool) -> Result<u64, String> {
+    make::prewarm_offline(all)
 }
 
 /// How many of `max` threads compiling host pipelines may compile at once

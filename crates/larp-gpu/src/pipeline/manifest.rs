@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 26] = [
+const RUNTIME_ONLY: [&str; 30] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -79,6 +79,10 @@ const RUNTIME_ONLY: [&str; 26] = [
     "LARP_VSYNC",
     "LARP_TEARING",
     "LARP_MOUSE_RAW_THREAD",
+    "LARP_INCREMENTAL_CACHE",
+    "LARP_PREWARM_MODE",
+    "LARP_RECOMPILE_TARGETS",
+    "LARP_KEEP_SRV_LAYOUT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -173,6 +177,7 @@ fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
 /// the listed pipelines are queued; until then every pipeline is made as
 /// without one). Hashes the executable, on the calling thread.
 pub(crate) fn load() {
+    super::incremental::ensure_loaded();
     if MANIFEST.get().is_some() {
         return;
     }
@@ -186,12 +191,23 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
+    let Some(parts) = parts_now(dir) else { return };
+    let identity = parts.identity();
+    let incremental = super::incremental::enabled();
+    let inc_env_ok = if incremental {
+        super::incremental::load(dir, *crate::shader_cache::strict_build(), parts.env_identity())
+    } else {
+        false
+    };
     let path = dir.join(FILE);
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
+            None if incremental && inc_env_ok => match decode_incremental(&bytes) {
+                Some(entries) => (entries, "incremental cross-build reuse"),
+                None => (Entries::new(), "corrupt, replaced at the next save"),
+            },
+            None => (Entries::new(), "another build's or env's, replaced at the next save"),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
         Err(e) => {
@@ -208,6 +224,7 @@ pub(crate) fn load() {
     if count > 0 {
         tracing::info!(
             entries = count,
+            source = found,
             ?mode,
             ms,
             "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
@@ -323,6 +340,19 @@ fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
     if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
         return None;
     }
+    decode_records(bytes)
+}
+
+/// Decodes records ignoring the per-exe `identity` header when incremental
+/// cross-build reuse verified that the non-exe environment matches.
+fn decode_incremental(bytes: &[u8]) -> Option<Entries> {
+    if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC {
+        return None;
+    }
+    decode_records(bytes)
+}
+
+fn decode_records(bytes: &[u8]) -> Option<Entries> {
     let mut entries = Entries::new();
     // `chunks_exact` leaves a torn last record out.
     for record in bytes[HEADER..].chunks_exact(RECORD) {
@@ -439,10 +469,54 @@ impl Parts {
         }
         *hash.finalize().as_bytes()
     }
+
+    /// Environment-only identity (everything that changes D3D12 blobs except
+    /// `exe` and `replacements`, which `incremental.rs` tracks per-shader).
+    fn env_identity(&self) -> [u8; IDENTITY] {
+        let mut hash = blake3::Hasher::new();
+        let mut part = |bytes: &[u8]| {
+            hash.update(&(bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        };
+        part(b"VODKA-ENV-ID-V1");
+        part(&self.dir);
+        part(&self.translation);
+        part(&[u8::from(self.diagnostics)]);
+        part(self.samplers);
+        for module in &self.modules {
+            part(module);
+        }
+        part(&(self.env.len() as u64).to_le_bytes());
+        for (key, value) in &self.env {
+            part(key);
+            part(value);
+        }
+        *hash.finalize().as_bytes()
+    }
 }
 
-/// This run's identity, `None` (no manifest) if the executable cannot be read.
-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
+fn parts_without_exe(dir: &Path) -> Parts {
+    let _ = crate::host::host();
+    Parts {
+        dir: dir.as_os_str().as_encoded_bytes().to_vec(),
+        exe: [0u8; 32],
+        translation: translation_settings(),
+        diagnostics: cfg!(feature = "diagnostics"),
+        replacements: [0u8; 32],
+        // After the host is made: its device primes the samplers.
+        samplers: super::samplers::identity(),
+        modules: [module("d3d12.dll"), module("D3D12Core.dll")],
+        env: blob_env(std::env::vars_os()),
+    }
+}
+
+/// Fast non-exe environment identity for `dir` (does not hash the executable).
+pub(crate) fn env_identity_for_dir(dir: &Path) -> [u8; IDENTITY] {
+    parts_without_exe(dir).env_identity()
+}
+
+/// This run's parts, `None` (no manifest) if the executable cannot be read.
+fn parts_now(dir: &Path) -> Option<Parts> {
     let exe = match exe_hash() {
         Ok(exe) => exe,
         Err(e) => {
@@ -450,19 +524,10 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
             return None;
         }
     };
-    let _ = crate::host::host();
-    let parts = Parts {
-        dir: dir.as_os_str().as_encoded_bytes().to_vec(),
-        exe,
-        translation: translation_settings(),
-        diagnostics: cfg!(feature = "diagnostics"),
-        replacements: crate::shader_replace::identity(),
-        // After the host is made: its device primes the samplers.
-        samplers: super::samplers::identity(),
-        modules: [module("d3d12.dll"), module("D3D12Core.dll")],
-        env: blob_env(std::env::vars_os()),
-    };
-    Some(parts.identity())
+    let mut parts = parts_without_exe(dir);
+    parts.exe = exe;
+    parts.replacements = crate::shader_replace::identity();
+    Some(parts)
 }
 
 /// The settings a translation runs with, matching `crate::shader_cache::build`.

@@ -125,6 +125,13 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+    /// Incrementally precompile cached hot (or all) shaders & D3D12 pipelines
+    /// directly from `LARP_CACHE_DIR/pipelines` without launching the title.
+    Prewarm {
+        /// Also prewarm cold never-drawn pipelines (equivalent to `LARP_PREWARM_MODE=all`).
+        #[arg(long)]
+        all: bool,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -220,6 +227,14 @@ fn main() -> Result<()> {
             pipelines,
             jobs,
         } => translate::prepare_shaders(paths, pipelines, jobs),
+        Command::Prewarm { all } => {
+            let cfg = larp_core::Config::load()?;
+            larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+            larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+            let made = larp_hle::modules::d3d12x::prewarm_offline(all).map_err(anyhow::Error::msg)?;
+            println!("prewarm        completed ({made} pipelines processed)");
+            Ok(())
+        }
         Command::Run {
             exe,
             unimplemented,

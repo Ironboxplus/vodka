@@ -58,6 +58,9 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// Marked hot by `listed()` (`drawn-pipelines.txt`, compute, or quad variant)
+    /// so `HOT_PASS_VERSION` promotion applies immediately.
+    hot_tier: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -80,6 +83,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: None,
+            hot_tier: AtomicBool::new(false),
         }
     }
 
@@ -98,6 +102,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: Some(base.clone()),
+            hot_tier: AtomicBool::new(true),
         }
     }
 
@@ -135,15 +140,59 @@ impl Pending {
         // start after the first, the listed ones with a blob on disk are passed
         // over undescribed (no shader translation, no root signature). A draw
         // asking for it since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let compute_stage = self.computes();
+        let is_hot_tier = compute_stage
+            || self.hot_tier.load(Ordering::Relaxed)
+            || self.base.is_some()
+            || self.asked.load(Ordering::Relaxed) != u64::MAX;
+        if is_hot_tier {
+            super::incremental::mark_hot_shaders(&self.shaders);
+        }
+        let warming = !compute_stage && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let dirty = super::incremental::is_pipeline_dirty(
+            &self.key,
+            &self.shaders,
+            self.base.is_some(),
+            is_hot_tier,
+        );
         let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let on_disk = expected.as_deref().is_some_and(super::blobs::on_disk);
+        let early_cutoff = dirty
+            && warming
+            && on_disk
+            && super::manifest::mode() == super::manifest::Mode::On
+            && super::incremental::try_early_cutoff(
+                &self.key,
+                &self.shaders,
+                self.base.is_some(),
+                is_hot_tier,
+            );
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
             warming,
-            expected.is_some(),
-            expected.as_deref().is_some_and(super::blobs::on_disk),
+            expected.is_some() && (!dirty || early_cutoff),
+            on_disk,
         );
         let skip = decision == super::manifest::Warm::Skip;
+        let record_root = || {
+            let is_quad = self.base.is_some();
+            let mut stage_names = Vec::with_capacity(self.shaders.len());
+            let mut hosts = Vec::with_capacity(self.shaders.len());
+            for s in &self.shaders {
+                let t = if is_quad && s.stage == "pixel" {
+                    s.quad_translated()
+                } else {
+                    s.translated()
+                };
+                if let Some(t) = t {
+                    stage_names.push(s.stage);
+                    hosts.push(&t.host);
+                }
+            }
+            if hosts.len() == self.shaders.len() && !hosts.is_empty() {
+                super::incremental::note_pipeline_root(&self.key, &stage_names, &hosts);
+            }
+        };
         let warmed = warm_or_make(
             skip,
             || {
@@ -158,6 +207,7 @@ impl Pending {
                 };
                 if made.is_some() || passed {
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    record_root();
                 } else if !checked {
                     super::manifest::forget(&self.key);
                 }
@@ -170,6 +220,7 @@ impl Pending {
                 if made.is_some() {
                     let name = super::blobs::take_last_name();
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    record_root();
                 }
                 made
             },
@@ -447,11 +498,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if let Some(made) = p.made.get() {
         if p.asked.load(Ordering::Relaxed) == u64::MAX {
             let frame = crate::frame::current();
-            if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-                && let Some(base) = &p.base
-            {
-                // The next start makes the variant with its pipeline ([`listed`]).
-                super::created::note_quad(&base.key);
+            if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                p.hot_tier.store(true, Ordering::Relaxed);
+                super::incremental::mark_hot_shaders(&p.shaders);
+                if let Some(base) = &p.base {
+                    // The next start makes the variant with its pipeline ([`listed`]).
+                    super::created::note_quad(&base.key);
+                } else if !p.computes() {
+                    super::created::note_drawn(&p.key);
+                }
             }
         }
         return made.as_ref();
@@ -459,10 +514,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        p.hot_tier.store(true, Ordering::Relaxed);
+        super::incremental::mark_hot_shaders(&p.shaders);
+        if let Some(base) = &p.base {
+            // The next start makes the variant with its pipeline ([`listed`]).
+            super::created::note_quad(&base.key);
+        } else if !p.computes() {
+            super::created::note_drawn(&p.key);
+        }
     }
     start(p, REQUESTED);
     if p.shaders.iter().any(|shader| shader.cull) {
@@ -1018,6 +1078,26 @@ fn lazy_pipelines() -> bool {
     })
 }
 
+/// Cached keys from `drawn-pipelines.txt` (empty set means no drawn history yet).
+fn drawn_history() -> &'static HashSet<String> {
+    static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
+    DRAWN.get_or_init(super::created::drawn)
+}
+
+/// Whether `key` is known hot for eager startup queueing (`created`): true for
+/// compute pipelines, under `PrewarmMode::All`, when no `drawn-pipelines.txt`
+/// history exists yet, or when `key` was drawn in an earlier run.
+fn should_eager_queue(p: &Pending) -> bool {
+    if p.computes() || p.base.is_some() || p.hot_tier.load(Ordering::Relaxed) {
+        return true;
+    }
+    if super::incremental::prewarm_mode(false) == super::incremental::PrewarmMode::All {
+        return true;
+    }
+    let drawn = drawn_history();
+    drawn.is_empty() || drawn.contains(p.key())
+}
+
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
@@ -1027,7 +1107,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     }
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    if !lazy_pipelines() {
+    if !lazy_pipelines() && should_eager_queue(&p) {
+        p.hot_tier.store(true, Ordering::Relaxed);
+        super::incremental::mark_hot_shaders(&p.shaders);
         queue(&p);
     }
     p
@@ -1049,6 +1131,67 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// says what it draws to. In one run 382 of the 451 pipelines with a
 /// variant drew to the two six-target sets, which 6,924 of the listed
 /// creations do.
+static OFFLINE_PREWARM: AtomicBool = AtomicBool::new(false);
+static OFFLINE_PREWARM_ALL: AtomicBool = AtomicBool::new(false);
+
+/// Marks a cold pipeline already clean & on disk as warmed without queueing it.
+fn try_mark_cold_warm(p: &Arc<Pending>) -> bool {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.asked.load(Ordering::Relaxed) != u64::MAX
+        || p.made.get().is_some()
+        || p.warmed.load(Ordering::Relaxed)
+        || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+    {
+        return false;
+    }
+    p.warmed.store(true, Ordering::Relaxed);
+    true
+}
+
+/// Offline incremental precompilation (`vodka prewarm [--all]`):
+/// warms cached hot (or all) pipelines directly from `created-pipelines.bin` +
+/// `created-shaders.bin` + `drawn-pipelines.txt` on the host D3D12 device
+/// without launching the title executable.
+pub(crate) fn prewarm_offline(all: bool) -> Result<u64, String> {
+    if super::blobs::dir().is_none() {
+        return Err("pipeline cache directory is not configured".to_owned());
+    }
+    if crate::host::host().is_none() {
+        return Err("host D3D12 device could not be created".to_owned());
+    }
+    super::incremental::ensure_loaded();
+    OFFLINE_PREWARM.store(true, Ordering::Relaxed);
+    OFFLINE_PREWARM_ALL.store(all, Ordering::Relaxed);
+    listed();
+    while !LISTED_QUEUED.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // Wait until every queued pipeline finishes compiling.
+    while WAITING.load(Ordering::Relaxed) > 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    HOLD.store(false, Ordering::Relaxed);
+    AVAILABLE.notify_all();
+    let blobs_not_written = super::blobs::drain_all();
+    super::blobs::save_created();
+    let made = FINISHED.load(Ordering::Relaxed);
+    let (sh_hits, sh_misses) = crate::shader_cache::counts();
+    tracing::info!(
+        made,
+        loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+        created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+        skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+        manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
+        shader_cache_hits = sh_hits,
+        shader_cache_misses = sh_misses,
+        early_cutoff_hits = super::incremental::EARLY_CUTOFF_HITS.load(Ordering::Relaxed),
+        dirty_pipelines = super::incremental::DIRTY_PIPELINES.load(Ordering::Relaxed),
+        blobs_not_written,
+        "pipelines: offline prewarm done"
+    );
+    Ok(made)
+}
+
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
@@ -1056,15 +1199,33 @@ fn listed() {
         // Before any listed pipeline is queued: those it names with a blob on
         // disk are passed over undescribed (`Pending::make`).
         super::manifest::load();
+        let prewarm_mode = if OFFLINE_PREWARM.load(Ordering::Relaxed)
+            && std::env::var_os("LARP_PREWARM_MODE").is_none()
+        {
+            if OFFLINE_PREWARM_ALL.load(Ordering::Relaxed) {
+                super::incremental::PrewarmMode::All
+            } else {
+                super::incremental::PrewarmMode::Hot
+            }
+        } else {
+            super::incremental::prewarm_mode(false)
+        };
+        super::incremental::set_promote_all(prewarm_mode == super::incremental::PrewarmMode::All);
         let list = super::created::list();
         let containers = super::created::containers();
         let with_variant = super::created::quads();
+        let drawn_set = if prewarm_mode == super::incremental::PrewarmMode::Hot {
+            let d = super::created::drawn();
+            if d.is_empty() { None } else { Some(d) }
+        } else {
+            None
+        };
         let target_sets: HashSet<String> = list
             .iter()
             .filter(|listed| with_variant.contains(&listed.key()))
             .filter_map(|listed| Some(listed.graphics()?.target_set()))
             .collect();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let [mut queued, mut variants, mut without_shader, mut cold_warm, mut cold_deferred] = [0u64; 5];
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -1078,16 +1239,47 @@ fn listed() {
             let graphics = listed.graphics();
             let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
-            queue(&p);
-            queued += 1;
-            if variant {
-                queue(&shared(Pending::quad_of(&p)));
+            let is_hot = prewarm_mode == super::incremental::PrewarmMode::All
+                || p.computes()
+                || with_variant.contains(p.key())
+                || drawn_set.as_ref().is_none_or(|d| d.contains(p.key()));
+            if is_hot {
+                p.hot_tier.store(true, Ordering::Relaxed);
+                super::incremental::mark_hot_shaders(&p.shaders);
+                queue(&p);
+                queued += 1;
+            } else {
+                let is_dirty = super::incremental::is_pipeline_dirty(p.key(), &p.shaders, p.base.is_some(), false);
+                if super::manifest::mode() == super::manifest::Mode::On
+                    && !is_dirty
+                    && super::manifest::expected(p.key()).as_deref().is_some_and(super::blobs::on_disk)
+                {
+                    if try_mark_cold_warm(&p) {
+                        super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+                        super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+                        cold_warm += 1;
+                    }
+                } else {
+                    if is_dirty {
+                        super::manifest::forget(p.key());
+                    }
+                    cold_deferred += 1;
+                }
+            }
+            if variant && (is_hot || with_variant.contains(p.key())) {
+                let q = shared(Pending::quad_of(&p));
+                q.hot_tier.store(true, Ordering::Relaxed);
+                super::incremental::mark_hot_shaders(&q.shaders);
+                queue(&q);
                 variants += 1;
             }
         }
         tracing::info!(
             listed = list.len(),
+            ?prewarm_mode,
             queued,
+            cold_warm,
+            cold_deferred,
             quad_mask_variants = variants,
             their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,
@@ -2024,6 +2216,10 @@ fn say_drained() {
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
+            early_cutoff_hits = super::incremental::EARLY_CUTOFF_HITS.load(Ordering::Relaxed),
+            dirty_pipelines = super::incremental::DIRTY_PIPELINES.load(Ordering::Relaxed),
+            shader_cache_hits = crate::shader_cache::counts().0,
+            shader_cache_misses = crate::shader_cache::counts().1,
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
             lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
             lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),

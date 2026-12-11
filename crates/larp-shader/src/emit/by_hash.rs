@@ -487,6 +487,46 @@ fn rule_of(h: u64) -> Option<Rule> {
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
+/// Aggregate 8-byte fingerprint of every `by_hash/` and `sites/table.rs` data
+/// file excluded from `larp_shader::sources()`. Used by incremental pipeline
+/// caching as an O(1) gate so `rules_for` per-shader dirty checks only run when
+/// at least one rule data file actually changed between builds.
+pub fn rules_sources_fingerprint() -> [u8; 8] {
+    static FP: std::sync::OnceLock<[u8; 8]> = std::sync::OnceLock::new();
+    *FP.get_or_init(|| {
+        const FILES: &[&str] = &[
+            include_str!("by_hash/alike.rs"),
+            include_str!("by_hash/batched_lane_reads.rs"),
+            include_str!("by_hash/bounded_scalar_reads.rs"),
+            include_str!("by_hash/chosen_samplers.rs"),
+            include_str!("by_hash/code.rs"),
+            include_str!("by_hash/counted_views.rs"),
+            include_str!("by_hash/defrag_scan.rs"),
+            include_str!("by_hash/exchanged_adds.rs"),
+            include_str!("by_hash/half_wave_lds.rs"),
+            include_str!("by_hash/idle_lds_reads.rs"),
+            include_str!("by_hash/ordered_views.rs"),
+            include_str!("by_hash/own_barriers.rs"),
+            include_str!("by_hash/rules.rs"),
+            include_str!("by_hash/stripped_gone.rs"),
+            include_str!("by_hash/whole.rs"),
+            include_str!("sites/table.rs"),
+        ];
+        let mut h = blake3::Hasher::new();
+        h.update(b"VODKA-RULES-FP-V1");
+        for text in FILES {
+            for line in text.split('\n') {
+                h.update(line.strip_suffix('\r').unwrap_or(line).as_bytes());
+                h.update(b"\n");
+            }
+            h.update(&[0]);
+        }
+        let mut out = [0u8; 8];
+        out.copy_from_slice(&h.finalize().as_bytes()[..8]);
+        out
+    })
+}
+
 /// The rules by hash that apply to the program in `container`, as one digest of their values
 /// (not of their source text, so that a comment or the order of a table's entries changes
 /// nothing): what each lookup above gives for it, the same lookups [`super::translate`]

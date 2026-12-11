@@ -208,11 +208,32 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// The strict whole-source build digest used as baseline when incremental mode
+/// is disabled or bootstrapping a brand-new cache directory.
+pub(crate) fn strict_build() -> &'static [u8; 32] {
+    build()
+}
+
+/// Canonical 128-bit content hash of a translated `HostShader` (exact encoded
+/// DXIL + bindings), powering true output-hash Early Cutoff in `incremental.rs`.
+pub(crate) fn content_hash16(shader: &HostShader) -> [u8; 16] {
+    let encoded = encode(shader);
+    let digest = blake3::hash(&encoded);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest.as_bytes()[..16]);
+    out
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    translation(
+        container,
+        "shader.dxil",
+        crate::pipeline::incremental::VARIANT_NORMAL,
+        translate,
+    )
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -220,12 +241,18 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    translation(
+        container,
+        "shader-quad-mask.dxil",
+        crate::pipeline::incremental::VARIANT_QUAD_MASKED,
+        translate,
+    )
 }
 
 fn translation(
     container: &[u8],
     id: &'static str,
+    variant: u8,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     // The screen effects left out of this program ([`postfx_strips`]): set around the
@@ -236,16 +263,20 @@ fn translation(
     let strips = postfx_strips(container);
     let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
     let out = match CACHE.get() {
-        Some(cache) => cached(
-            cache,
-            id,
-            build(),
-            larp_shader::emit::host_uses_wave32(),
-            larp_shader::emit::differs_by_diagnostics(container),
-            &postfx_key(larp_shader::emit::rules_for(container), strips),
-            container,
-            translate,
-        ),
+        Some(cache) => {
+            let effective_build =
+                crate::pipeline::incremental::resolve_shader_build_key(container, variant, build);
+            cached(
+                cache,
+                id,
+                &effective_build,
+                larp_shader::emit::host_uses_wave32(),
+                larp_shader::emit::differs_by_diagnostics(container),
+                &postfx_key(larp_shader::emit::rules_for(container), strips),
+                container,
+                translate,
+            )
+        }
         None => translate(container),
     };
     if strips.any() {

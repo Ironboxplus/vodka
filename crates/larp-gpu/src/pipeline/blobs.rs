@@ -166,6 +166,11 @@ pub(crate) fn save_created() {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
         None => {}
     }
+    match super::incremental::flush(!super::make::holding_input()) {
+        Some(Ok(shaders)) => tracing::debug!(shaders, "pipeline incremental cache: saved for the next start"),
+        Some(Err(e)) => tracing::warn!(error = %e, "pipeline incremental cache: not saved"),
+        None => {}
+    }
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -1105,6 +1110,22 @@ pub(crate) fn end() {
         .unwrap_or_else(|e| e.into_inner()),
     );
     say("the end");
+}
+
+/// Waits up to 60 s for every queued pipeline blob to finish writing to disk
+/// (used by offline `vodka prewarm` so zero blobs are dropped on exit).
+/// Returns the number of blobs still unwritten (0 on clean completion).
+pub(crate) fn drain_all() -> u64 {
+    let (lock, done) = &FLUSH;
+    let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    drop(
+        done.wait_timeout_while(held, Duration::from_secs(60), |_| {
+            COUNTS.queue.load(Acquire) > 0
+        })
+        .unwrap_or_else(|e| e.into_inner()),
+    );
+    say("offline prewarm");
+    COUNTS.queue.load(Acquire)
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the
