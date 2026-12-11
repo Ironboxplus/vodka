@@ -167,10 +167,10 @@ std::arch::global_asm!(
     "and rax, 15",
     "jz 6f",
     "sub rcx, rax",
-    "push rcx",
+    "mov r9, rcx",
     "mov rcx, rax",
     "rep movsb",
-    "pop rcx",
+    "mov rcx, r9",
     "6:",
     "mov rdx, rcx",
     "shr rdx, 6",
@@ -188,6 +188,7 @@ std::arch::global_asm!(
     "add rdi, 64",
     "dec rdx",
     "jnz 7b",
+    "sfence",
     "and rcx, 63",
     "8:",
     "test rcx, rcx",
@@ -196,7 +197,6 @@ std::arch::global_asm!(
     "9:",
     ".globl larp_stream_wc_end",
     "larp_stream_wc_end:",
-    "sfence",
     "xor eax, eax",
     "pop rsi",
     "pop rdi",
@@ -597,16 +597,34 @@ mod stream_wc_tests {
     #[test]
     fn stream_to_wc_recovers_cleanly_from_unreadable_source_page() {
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            VirtualProtect,
         };
         unsafe {
-            let guarded = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
-            assert!(!guarded.is_null());
-            let mut dst = vec![0u8; 256];
-            for len in [1usize, 64, 128, 256] {
-                assert!(!stream_to_wc(guarded.cast::<u8>(), dst.as_mut_ptr(), len), "len={len}");
+            let base = VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!base.is_null());
+            let mut old_prot = 0u32;
+            let page1 = base.cast::<u8>().add(4096);
+            assert_ne!(VirtualProtect(page1.cast(), 4096, PAGE_NOACCESS, &mut old_prot), 0);
+
+            let mut dst = vec![0u8; 512];
+            for dst_off in 0..16usize {
+                for len in [1usize, 15, 64, 65, 128, 256] {
+                    assert!(
+                        !stream_to_wc(page1, dst.as_mut_ptr().add(dst_off), len),
+                        "direct fault dst_off={dst_off} len={len}"
+                    );
+                }
             }
-            VirtualFree(guarded, 0, MEM_RELEASE);
+            for back in [1usize, 7, 16, 64, 73, 128, 140] {
+                for dst_off in [0usize, 3, 9, 15] {
+                    assert!(
+                        !stream_to_wc(page1.sub(back), dst.as_mut_ptr().add(dst_off), back + 32),
+                        "mid-copy fault back={back} dst_off={dst_off}"
+                    );
+                }
+            }
+            VirtualFree(base, 0, MEM_RELEASE);
         }
     }
 }

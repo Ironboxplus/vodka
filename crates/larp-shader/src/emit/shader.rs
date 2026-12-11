@@ -923,8 +923,11 @@ impl Shader {
             }
         }
         // After clean-up passes and before metadata/PSV0, which name the group size
-        // the 1-Wave32 mesh fold may shrink from 64/96/128 to 32.
-        self.try_fold_mesh_wave32();
+        // the 1-Wave32 mesh fold may shrink from 64/96/128 to 32 (skipped when
+        // `LARP_SHADER_OPT=0`).
+        if passes != 0 {
+            self.try_fold_mesh_wave32();
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1539,8 +1542,9 @@ mod tests {
                 (s.m.i32(128), s.m.i32(64))
             };
             s.op(b0, "setMeshOutputCounts", Attr::NoUnwind, voidt, 168, &[v_cnt, p_cnt]);
-            let tid = s.op(b0, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
             let zero = s.m.i32(0);
+            // Exercise opcode 95 (`threadIdInGroup.i32`) so `drop_unused_functions` cleanup is tested.
+            let tid = s.op(b0, "threadIdInGroup.i32", Attr::ReadNone, i32t, 95, &[zero]);
             let cond = s.m.cmp(b0, pred::EQ, tid, zero);
             let body = s.m.new_block();
             if with_abort {
@@ -1549,9 +1553,7 @@ mod tests {
                 s.abort_block = Some(abort);
                 s.m.terminate(b0, Term::CondBr(cond, abort, body));
             } else {
-                let early = s.m.new_block();
-                s.m.terminate(early, Term::Ret);
-                s.m.terminate(b0, Term::CondBr(cond, early, body));
+                s.m.terminate(b0, Term::Br(body));
             }
             if with_ballot {
                 let t = s.m.bool(true);
@@ -1566,15 +1568,20 @@ mod tests {
             s
         };
 
-        let mut ok_const = make_mesh(true, true, false);
-        assert!(ok_const.try_fold_mesh_wave32());
-        assert_eq!(ok_const.threads, Some([32, 1, 1]));
+        // 1. Single normal exit + intra-wave32 ballot (no abort_block) -> folds to 32 threads & finishes cleanly.
+        let mut ok_wave = make_mesh(false, true, false);
+        assert!(ok_wave.try_fold_mesh_wave32());
+        assert_eq!(ok_wave.threads, Some([32, 1, 1]));
+        assert!(!ok_wave.finish().is_empty());
 
-        let mut ok_exact = make_mesh(true, true, true);
-        assert!(ok_exact.try_fold_mesh_wave32());
-        assert_eq!(ok_exact.threads, Some([32, 1, 1]));
+        // 2. Dynamic uniform LARP_MESH_EXACT counts in Block 0 + abort_block (no wave ops) -> folds cleanly.
+        let mut ok_exact_abort = make_mesh(true, false, true);
+        assert!(ok_exact_abort.try_fold_mesh_wave32());
+        assert_eq!(ok_exact_abort.threads, Some([32, 1, 1]));
+        assert!(!ok_exact_abort.finish().is_empty());
 
-        let mut refused = make_mesh(false, true, false);
+        // 3. abort_block + waveActiveBallot -> MUST refuse to avoid ITS warp-mixing / lane drop.
+        let mut refused = make_mesh(true, true, false);
         assert!(!refused.try_fold_mesh_wave32());
         assert_eq!(refused.threads, Some([128, 1, 1]));
     }

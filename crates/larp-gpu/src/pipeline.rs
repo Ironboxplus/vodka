@@ -514,6 +514,13 @@ fn untranslated(
     use larp_shader::HwStage;
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
+    incremental::note_shader_translated(
+        incremental::container_hash64(container),
+        incremental::VARIANT_NORMAL,
+        container,
+        &host,
+        &programs,
+    );
     Some(native_half(host, programs))
 }
 

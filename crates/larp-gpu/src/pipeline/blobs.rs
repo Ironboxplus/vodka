@@ -161,12 +161,21 @@ pub(crate) fn save_created() {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
         _ => {}
     }
-    match super::manifest::flush() {
-        Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
-        None => {}
-    }
-    match super::incremental::flush(!super::make::holding_input()) {
+    let manifest_ok = match super::manifest::flush() {
+        Some(Ok(entries)) => {
+            tracing::debug!(entries, "pipeline warm manifest: saved for the next start");
+            true
+        }
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "pipeline warm manifest: not saved");
+            false
+        }
+        None => true,
+    };
+    let commit = manifest_ok
+        && super::make::listed_complete_and_unheld()
+        && super::manifest::mode() != super::manifest::Mode::Off;
+    match super::incremental::flush(commit) {
         Some(Ok(shaders)) => tracing::debug!(shaders, "pipeline incremental cache: saved for the next start"),
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline incremental cache: not saved"),
         None => {}
@@ -636,7 +645,7 @@ pub(crate) fn pipeline(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if kind != "compute" && pass_over_if_on_disk(name) {
+    if (kind != "compute" || super::make::is_offline_prewarm()) && pass_over_if_on_disk(name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);

@@ -100,8 +100,9 @@ uint view_shift(uint e) { return view_shifts.Load(min(e, 2097151u) << 2u); }
 
 ByteAddressBuffer heap_bab(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Buffer<uint> heap_buffer(uint i) { Buffer<uint> r = ResourceDescriptorHeap[i]; return r; }
-RWBuffer<float4> heap_rwbuffer(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
+RWBuffer<uint> heap_rwbuffer(uint i) { RWBuffer<uint> r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_texture(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
+Texture2D<uint4> heap_texture_u(uint i) { Texture2D<uint4> r = ResourceDescriptorHeap[i]; return r; }
 Texture2DArray<float4> heap_texture_array(uint i) { Texture2DArray<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWTexture2D<float4> heap_rwtexture(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 
@@ -129,10 +130,11 @@ uint view_dword(uint2 w, uint k) { return heap_bab(w.x).Load((w.y + k) << 2u); }
 float view_float(uint2 w, uint k) { return asfloat(view_dword(w, k)); }
 
 uint typed_x(uint e, uint i) { return heap_buffer(min(e, NULL_SLOT)).Load(min(i, MAX_INDEX)); }
-uint typed_rw_x(uint e, uint i) { return asuint(heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)].x); }
-void typed_rw_store(uint e, uint i, uint w) { heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)] = asfloat(uint4(w, w, w, w)); }
+uint typed_rw_x(uint e, uint i) { return heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)]; }
+void mark_tile(uint e, uint i) { InterlockedOr(heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)], 0x4000u); }
 
 Texture2D<float4> tex(uint e) { return heap_texture(min(e, NULL_SLOT)); }
+Texture2D<uint4> tex_u(uint e) { return heap_texture_u(min(e, NULL_SLOT)); }
 Texture2DArray<float4> tex_array(uint e) { return heap_texture_array(min(e, NULL_SLOT)); }
 RWTexture2D<float4> rwtex(uint e) { return heap_rwtexture(min(e, NULL_SLOT)); }
 Texture2D<float4> heap_tex(uint x) { return heap_texture(min(x >> 5u, TITLE_SLOTS_END)); }
@@ -466,7 +468,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         float  gb3c0_w = tex(e_0_3c0).Load(pix_coord).w;
         float4 gb560 = tex(e_0_560).Load(pix_coord);
         uint   depth_bits = asuint(tex(e_0_540).Load(pix_coord).x);
-        uint   stencil_y = asuint(tex(e_0_320).Load(pix_coord).y);
+        uint   stencil_y = tex_u(e_0_320).Load(pix_coord).y;
         float4 gb440 = tex(e_0_440).Load(pix_coord);
 
         // View ray (v28, v25, v26) and shadow-space ray (v31, v32, v33).
@@ -1291,11 +1293,11 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             float hd2 = tex(e_0_6a0).Load(int3(uint2(x_p, y_m), 0)).x;
                             float hd3 = tex(e_0_6a0).Load(int3(uint2(x_m, y_m), 0)).x;
 
-                            uint hs1 = asuint(tex(e_0_6e0).Load(int3(uint2(x_s, y_p), 0)).x);
-                            uint hs0 = asuint(tex(e_0_6e0).Load(int3(uint2(x_m, y_s), 0)).x);
-                            uint hs2 = asuint(tex(e_0_6e0).Load(int3(uint2(x_p, y_m), 0)).x);
-                            uint hs3 = asuint(tex(e_0_6e0).Load(int3(uint2(x_m, y_m), 0)).x);
-                            uint hsc = asuint(tex(e_0_6e0).Load(int3(uint2(px_u >> 1u, py_u >> 1u), 0)).x);
+                            uint hs1 = tex_u(e_0_6e0).Load(int3(uint2(x_s, y_p), 0)).x;
+                            uint hs0 = tex_u(e_0_6e0).Load(int3(uint2(x_m, y_s), 0)).x;
+                            uint hs2 = tex_u(e_0_6e0).Load(int3(uint2(x_p, y_m), 0)).x;
+                            uint hs3 = tex_u(e_0_6e0).Load(int3(uint2(x_m, y_m), 0)).x;
+                            uint hsc = tex_u(e_0_6e0).Load(int3(uint2(px_u >> 1u, py_u >> 1u), 0)).x;
 
                             float z_a = abs(z_eval);
                             float w0 = (0.075f > abs(fmad(fneg(z_a), rcp_(abs(hd0)), 1.0f))) ? 1.0f : 0.0f;
@@ -1324,7 +1326,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                         }
                         else
                         {
-                            uint hsc = asuint(tex(e_0_6e0).Load(pix_coord).x);
+                            uint hsc = tex_u(e_0_6e0).Load(pix_coord).x;
                             float sc_v = fmul(0.00392156886f, float(hsc & 0xffu));
                             ao_base = saturate(fmad(sc_v, sc_v, ao_base));
                         }
@@ -1639,7 +1641,6 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         uint nx = (uint(asfloat(view_dword(wh, 0u))) + 15u) >> 4u;
         uint ny = (uint(asfloat(view_dword(wh, 1u))) + 15u) >> 4u;
         uint i = (nx * (tile_y >> 4u) + (tile_x >> 4u)) + ((ny * nx) << 1u);
-        uint w = typed_rw_x(e_0_780, i) | 0x4000u;
-        typed_rw_store(e_0_780, i, w);
+        mark_tile(e_0_780, i);
     }
 }

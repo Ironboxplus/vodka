@@ -351,7 +351,7 @@ fn strips_of(depth_of_field: bool, vignette: bool, dark_edges: bool, heat_haze: 
 /// `darner-gpu` `shader_cache` (GPL-3.0-or-later, release v2026.12.04.01). The translator reads
 /// none of them, so they are not in `larp_shader::SWITCHES`: only the programs they change get
 /// keys of their own ([`postfx_key`]).
-fn postfx_asked() -> Strips {
+pub(crate) fn postfx_asked() -> Strips {
     *ASKED.get_or_init(|| {
         let asked = strips_of(
             KEEP_DEPTH_OF_FIELD.load(Ordering::Relaxed),

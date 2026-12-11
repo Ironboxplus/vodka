@@ -1575,7 +1575,7 @@ impl Module {
         if normal_ret_count == 0 || tid_insts.is_empty() {
             return false;
         }
-        if uses_wave_op && normal_ret_count > 1 {
+        if uses_wave_op && (normal_ret_count > 1 || abort.is_some()) {
             return false;
         }
 
@@ -1686,7 +1686,10 @@ impl Module {
             .filter(|&b| reached[b])
             .chain(std::iter::once(old_entry))
         {
-            if matches!(self.blocks[b].term, Some(Term::Ret)) && Some(b) != abort {
+            // Redirect every reached `Term::Ret` (including `abort_block` when
+            // `!uses_wave_op`) to `loop_latch` so a lane that returns early or
+            // hits LOOP_LIMIT on pass 0 still runs virtual threads `lane + 32*k`.
+            if matches!(self.blocks[b].term, Some(Term::Ret)) {
                 self.blocks[b].term = Some(Term::Br(loop_latch));
             }
             if let Some(Term::CondBr(ref mut c, _, _)) = self.blocks[b].term
@@ -1711,6 +1714,9 @@ impl Module {
                 });
             }
         }
+        // Remove now-unreferenced `dx.op.threadIdInGroup.i32` (and any dead-block)
+        // declarations so the emitted DXIL module passes DXIL validation.
+        self.drop_unused_functions();
         true
     }
 }

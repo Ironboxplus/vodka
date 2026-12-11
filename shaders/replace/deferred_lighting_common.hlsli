@@ -101,7 +101,7 @@ static Texture3D<uint4> open_tex3d_u(uint base, uint off) {
     return ResourceDescriptorHeap[min(load_slot(base + off), NULL_SLOT)];
 }
 
-static Buffer<float4> open_tbuf_f(uint base, uint off) {
+static Buffer<uint> open_tbuf_u(uint base, uint off) {
     return ResourceDescriptorHeap[min(load_slot(base + off), NULL_SLOT)];
 }
 
@@ -604,7 +604,7 @@ PSOut main(float4 sv_pos : SV_Position) {
             uint tw = ((uint)c_screen.x + 15u) >> 4u;
             uint th = ((uint)c_screen.y + 15u) >> 4u;
             uint tidx = (py_u >> 4u) * tw + (px_u >> 4u) + ((tw * th) << 1u);
-            uint tflg = asuint(open_tbuf_f(t0, 0x0080u)[min(tidx, 134217727u)].x);
+            uint tflg = open_tbuf_u(t0, 0x0080u)[min(tidx, 134217727u)];
             Texture2D<float4> tex_sh = open_tex2d_f(t0, 0x0be0u);
             float sh0 = tex_sh.Load(int3(px_u, py_u, 0)).x;
             sun_sh = sh0 * sh0;
@@ -1375,7 +1375,7 @@ PSOut main(float4 sv_pos : SV_Position) {
     float  caust_ibl = 0.0f;
     if (c_scales.x > 0.0f || c_scales.y > 0.0f) {
         float2 uv_g = c_screen.zw * float2((float)px_u + 1.0f, (float)py_u + 1.0f);
-        uint4 g_pk = asuint(open_tex2d_f(t1, 0x0120u).GatherRed(s0, uv_g));
+        uint4 g_pk = open_tex2d_u(t1, 0x0120u).GatherRed(s0, uv_g);
         float4 m_a = saturate(asfloat(0x3d042108u) * float4((float)((g_pk.x >> 6u) & 31u), (float)((g_pk.y >> 6u) & 31u), (float)((g_pk.z >> 6u) & 31u), (float)((g_pk.w >> 6u) & 31u)));
         float4 m_b = saturate(asfloat(0x3d042108u) * float4((float)((g_pk.x >> 11u) & 31u), (float)((g_pk.y >> 11u) & 31u), (float)((g_pk.z >> 11u) & 31u), (float)((g_pk.w >> 11u) & 31u)));
         if (any(m_a > 0.0f) || any(m_b > 0.0f)) {

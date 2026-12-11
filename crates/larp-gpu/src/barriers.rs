@@ -238,19 +238,6 @@ fn written_layout(layout: u32) -> bool {
 /// sync of the title's `(layout, access, sync)` (the module's notes say why
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
-/// Whether `LAYOUT_SHADER_RESOURCE` stays intact instead of being widened to
-/// `LAYOUT_GENERIC_READ | ACCESS_COPY_SOURCE` (`LARP_KEEP_SRV_LAYOUT`, default
-/// off; set to `1`/`on`/`true`/`yes` to opt in for Ada DCC preservation A/B testing).
-pub(crate) fn keep_srv_layout_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_KEEP_SRV_LAYOUT")
-            .ok()
-            .as_deref()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-    })
-}
-
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
@@ -264,7 +251,6 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
                 (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
             }
         }
-        LAYOUT_SHADER_RESOURCE if keep_srv_layout_on() => (LAYOUT_SHADER_RESOURCE, access, sync),
         LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
             let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
@@ -1547,8 +1533,8 @@ fn layout_holds(layout: u32) -> u32 {
         3 => 0x8,
         4 => 0x10 | 0x20,
         5 => 0x20,
-        // (Kept as SHADER_RESOURCE when `LARP_KEEP_SRV_LAYOUT` is on.)
-        6 => if keep_srv_layout_on() { SHADER } else { SHADER | 0x800 },
+        // (GENERIC_READ on the host, [`side`].)
+        6 => SHADER | 0x800,
         7 => 0x800,
         8 => 0x400,
         9 => 0x2000,

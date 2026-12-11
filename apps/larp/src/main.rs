@@ -229,6 +229,19 @@ fn main() -> Result<()> {
         } => translate::prepare_shaders(paths, pipelines, jobs),
         Command::Prewarm { all } => {
             let cfg = larp_core::Config::load()?;
+            // Load saved settings.ini (e.g. post-processing strip toggles) so offline
+            // prewarm computes the exact same shader cache keys and manifest identity
+            // as `vodka run`.
+            if let Some(settings) = std::fs::read_dir(&cfg.data_dir)
+                .ok()
+                .and_then(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .map(|e| e.path().join("settings.ini"))
+                        .find(|p| p.is_file())
+                })
+            {
+                larp_hle::settings::load(settings);
+            }
             larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
             larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
             let made = larp_hle::modules::d3d12x::prewarm_offline(all).map_err(anyhow::Error::msg)?;

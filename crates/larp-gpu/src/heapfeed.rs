@@ -712,7 +712,25 @@ fn uploads_made(arena: bool, bytes: u64) {
 /// showed whole when the card buffer was made and which stays reserved for
 /// the run, so it is read where it is; a fault all the same goes to the
 /// kernel's read, and a range the kernel cannot read either is zeros.
+/// Copies `len` bytes of title memory at `src` into `dst` (cached host RAM
+/// such as scratch or staging `Vec<u8>`). Uses AVX2 temporal copy (`copy_known`)
+/// so subsequent CPU reads hit L1/L2 cache.
 fn take(src: usize, dst: *mut u8, len: usize) {
+    if crate::safecopy::copy_known(src as *const u8, dst, len) {
+        return;
+    }
+    count(FAULTED, 1);
+    // SAFETY: `dst` is mapped writable host memory of `len` bytes.
+    let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    if !crate::host::read_title(src as *const u8, into) {
+        into.fill(0);
+    }
+}
+
+/// Copies `len` bytes of title memory at `src` directly into Write-Combining
+/// mapped upload memory (`dst`, `D3D12_HEAP_TYPE_UPLOAD` / BAR1) using
+/// non-temporal streaming stores (`movntdq`) to avoid CPU cache pollution.
+fn take_wc(src: usize, dst: *mut u8, len: usize) {
     if crate::safecopy::stream_to_wc(src as *const u8, dst, len) {
         return;
     }
@@ -833,7 +851,7 @@ impl Feed {
                         let dst_off = (cursor - block.start) as usize;
                         // SAFETY: `data` is mapped upload memory of `block_len` bytes,
                         // written sequentially left-to-right.
-                        take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
+                        take_wc(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
                     }
                     let dst_off = (w.at - block.start) as usize;
                     let len = w.len as usize;
@@ -985,7 +1003,7 @@ impl Feed {
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
             return Ok(());
         }
-        take(from, data, to - from);
+        take_wc(from, data, to - from);
         Ok(())
     }
 }
@@ -1215,7 +1233,7 @@ fn flush_sharded_batch(
                     let dst_off = (cursor - block.start) as usize;
                     // SAFETY: `data` is mapped upload memory of `block_len` bytes,
                     // written sequentially left-to-right.
-                    take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
+                    take_wc(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
                 }
                 let dst_off = (w.at - block.start) as usize;
                 let len = usize::from(w.len);
@@ -1534,7 +1552,7 @@ struct Pending {
 
 impl Pending {
     fn take(self) {
-        take(self.src, self.dst, self.len);
+        take_wc(self.src, self.dst, self.len);
         self.writer.fetch_sub(1, Ordering::Release);
     }
 }

@@ -92,7 +92,12 @@ pub(crate) const PASS_VERSION: [u16; 64] = [0; 64];
 /// while leaving ~81k cold never-drawn graphics pipelines at `Warm::Skip`.
 ///
 /// Version promotion is monotonic via `PASS_VERSION[b].max(HOT_PASS_VERSION[b])`.
-pub(crate) const HOT_PASS_VERSION: [u16; 64] = [0; 64];
+pub(crate) const HOT_PASS_VERSION: [u16; 64] = {
+    let mut v = [0u16; 64];
+    // Rev 1: fix fold_mesh_wave32 drop_unused_functions() + sound abort_block/wave handling.
+    v[18] = 1; // FEAT_USED_MESH_FOLDABLE
+    v
+};
 
 // --- Pipeline root-signature / state feature bitset (32 bits) ---
 pub(crate) const ROOT_STAGE_MESH: u32 = 1 << 0;
@@ -335,6 +340,18 @@ pub(crate) fn classify_programs_static(programs: &[NativeProgram], quad_masked: 
         if prog.layout.iter().any(|p| matches!(p.root, RootType::Table { .. })) {
             f |= FEAT_USED_TABLE_LOADS;
         }
+        if prog.layout.iter().any(|p| p.root == RootType::ImmediateSampler)
+            || prog.used.iter().any(|u| u.root == RootType::ImmediateSampler)
+        {
+            f |= FEAT_USED_STATIC_SAMPLERS;
+        }
+        if prog
+            .used
+            .iter()
+            .any(|u| u.root == RootType::Table && u.kind == larp_shader::ResourceType::Cbv)
+        {
+            f |= FEAT_USED_DIRECT_CONSTANTS;
+        }
         let mut prog_uses_lds = false;
         let mut prog_uses_lane_sync = false;
         match decode(&prog.code) {
@@ -343,6 +360,9 @@ pub(crate) fn classify_programs_static(programs: &[NativeProgram], quad_masked: 
                     if inst.encoding == Encoding::Ds {
                         f |= FEAT_USED_LDS;
                         prog_uses_lds = true;
+                    }
+                    if matches!(inst.encoding, Encoding::Flat | Encoding::Global) {
+                        f |= FEAT_USED_MEMORY_VM;
                     }
                     if inst.encoding == Encoding::Vop3p {
                         f |= FEAT_USED_FP16;
@@ -360,8 +380,7 @@ pub(crate) fn classify_programs_static(programs: &[NativeProgram], quad_masked: 
                         {
                             f |= FEAT_USED_MESH_ALLOC_REQ;
                         }
-                        if name.starts_with("v_readlane")
-                            || name.starts_with("v_writelane")
+                        if name.starts_with("v_writelane")
                             || name.starts_with("v_permlane")
                             || name.starts_with("ds_swizzle")
                             || name.starts_with("ds_bpermute")
@@ -440,7 +459,11 @@ pub(crate) fn classify_container_static(container: &[u8], quad_masked: bool) -> 
     let Ok(programs) = larp_shader::native_programs(dxil.data) else {
         return ALL_STAGE_BITS | ALL_CAPABILITY_BITS | if quad_masked { FEAT_USED_QUAD_MASK } else { 0 };
     };
-    classify_programs_static(&programs, quad_masked)
+    let mut f = classify_programs_static(&programs, quad_masked);
+    if larp_shader::emit::sites::listed(container_hash64(container)) {
+        f |= FEAT_USED_RAYQUERY;
+    }
+    f
 }
 
 pub(crate) fn classify_shader_features(
@@ -761,6 +784,7 @@ struct Runtime {
     targets: Targets,
     env_matches_disk: bool,
     has_saved_global_nonzero: AtomicBool,
+    has_saved_hot_nonzero: AtomicBool,
     promote_all: AtomicBool,
     rules_sources_changed: bool,
     current_rules_fp: [u8; 8],
@@ -834,6 +858,28 @@ pub(crate) fn ensure_loaded() {
 pub(crate) fn set_promote_all(all: bool) {
     if let Some(rt) = STATE.get() {
         rt.promote_all.store(all, Relaxed);
+    }
+}
+
+/// Replaces the persisted `hot_shaders` set with the exact set of genuinely
+/// hot shaders identified by `listed()` (`drawn-pipelines.txt` + compute + quad
+/// variants), cleaning up any cold shaders previously marked during `--all`.
+pub(crate) fn reconcile_hot_shaders(exact_hot: HashSet<u64>) {
+    let Some(rt) = STATE.get() else { return };
+    if exact_hot.is_empty() {
+        return;
+    }
+    {
+        let mut hot = rt.hot_shaders.write().unwrap_or_else(|e| e.into_inner());
+        if *hot == exact_hot {
+            return;
+        }
+        *hot = exact_hot.clone();
+    }
+    let mut guard = rt.index.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.0.hot_shaders != exact_hot {
+        guard.0.hot_shaders = exact_hot;
+        guard.1 = true;
     }
 }
 
@@ -935,6 +981,7 @@ pub(crate) fn load(entries_dir: &Path, strict_baseline: [u8; 32], current_env_id
         .values()
         .any(|e| e.target_rev != 0 || e.global_pass_digest != 0)
         || disk.pipelines.values().any(|e| e.root_digest != 0);
+    let has_saved_hot_nonzero = disk.shaders.values().any(|e| e.pass_digest != 0);
     let hot_shaders = disk.hot_shaders.clone();
 
     tracing::info!(
@@ -955,6 +1002,7 @@ pub(crate) fn load(entries_dir: &Path, strict_baseline: [u8; 32], current_env_id
         targets,
         env_matches_disk,
         has_saved_global_nonzero: AtomicBool::new(has_saved_global_nonzero),
+        has_saved_hot_nonzero: AtomicBool::new(has_saved_hot_nonzero),
         promote_all: AtomicBool::new(false),
         rules_sources_changed: rules_changed,
         current_rules_fp,
@@ -1070,6 +1118,9 @@ pub(crate) fn note_shader_translated(
     if next.target_rev != 0 || next.global_pass_digest != 0 {
         rt.has_saved_global_nonzero.store(true, Relaxed);
     }
+    if next.pass_digest != 0 {
+        rt.has_saved_hot_nonzero.store(true, Relaxed);
+    }
     guard.0.shaders.insert((shader_hash, variant), next);
     guard.1 = true;
 }
@@ -1171,109 +1222,125 @@ pub(crate) fn is_pipeline_dirty(
         && !any_root_bump
         && !rt.rules_sources_changed
         && !rt.has_saved_global_nonzero.load(Relaxed)
+        && !(use_hot && rt.has_saved_hot_nonzero.load(Relaxed))
     {
         return false;
     }
 
-    let mut dirty = false;
-    let mut pending_static_updates: Vec<((u64, u8), u64, [u8; 8])> = Vec::new();
-    {
-        let guard = rt.index.lock().unwrap_or_else(|e| e.into_inner());
-        let disk = &guard.0;
-
-        for s in shaders {
-            let Some(h) = parse_hash16(&s.hash) else {
-                dirty = true;
-                break;
-            };
+    // Snapshot saved shader/pipeline metadata under the lock, then release
+    // `rt.index` BEFORE running GFX10 static decoding or `rules_hash8`.
+    let parsed_shaders: Vec<(Option<u64>, u8, u64, u8)> = shaders
+        .iter()
+        .map(|s| {
+            let h = parse_hash16(&s.hash);
             let sc = stage_code_of_name(s.stage);
             let sb = stage_bit_of_name(s.stage);
-            if rt.dirty_replacements.contains(&(h, sc)) {
-                dirty = true;
-                break;
-            }
             let primary_variant = if is_quad && s.stage == "pixel" {
                 VARIANT_QUAD_MASKED
             } else {
                 VARIANT_NORMAL
             };
-            let saved_entry = disk.shaders.get(&(h, primary_variant)).copied();
-            let saved_rev = saved_entry.map_or(0, |e| e.target_rev);
-            let want_rev = rt.targets.rev_for(h, sb);
-            if want_rev != saved_rev {
+            (h, sc, sb, primary_variant)
+        })
+        .collect();
+    let pip_key = hex16(key_hex);
+    let (saved_entries, saved_root) = {
+        let guard = rt.index.lock().unwrap_or_else(|e| e.into_inner());
+        let disk = &guard.0;
+        let se: Vec<Option<ShaderEntry>> = parsed_shaders
+            .iter()
+            .map(|&(h, _, _, var)| h.and_then(|h| disk.shaders.get(&(h, var)).copied()))
+            .collect();
+        let sr = pip_key.and_then(|k| disk.pipelines.get(&k).copied());
+        (se, sr)
+    };
+
+    let mut dirty = false;
+    let mut pending_static_updates: Vec<((u64, u8), u64, [u8; 8])> = Vec::new();
+    for ((s, &(h_opt, sc, sb, primary_variant)), saved_entry) in shaders.iter().zip(&parsed_shaders).zip(saved_entries) {
+        let Some(h) = h_opt else {
+            dirty = true;
+            break;
+        };
+        if rt.dirty_replacements.contains(&(h, sc)) {
+            dirty = true;
+            break;
+        }
+        let saved_rev = saved_entry.map_or(0, |e| e.target_rev);
+        let want_rev = rt.targets.rev_for(h, sb);
+        if want_rev != saved_rev {
+            dirty = true;
+            break;
+        }
+        let mut computed_rules: Option<[u8; 8]> = None;
+        if rt.rules_sources_changed && !s.container.is_empty() {
+            let now_rules = rules_hash8(&s.container);
+            computed_rules = Some(now_rules);
+            let prev_rules = saved_entry.map_or([0u8; 8], |e| e.rules_hash);
+            if prev_rules == [0u8; 8] {
+                if now_rules != [0u8; 8] {
+                    dirty = true;
+                    break;
+                }
+            } else if prev_rules != now_rules {
                 dirty = true;
                 break;
             }
-            if rt.rules_sources_changed && !s.container.is_empty() {
-                let now_rules = rules_hash8(&s.container);
-                let prev_rules = saved_entry.map_or([0u8; 8], |e| e.rules_hash);
-                if prev_rules == [0u8; 8] {
-                    if now_rules != [0u8; 8] {
-                        dirty = true;
-                        break;
-                    }
-                } else if prev_rules != now_rules {
-                    dirty = true;
-                    break;
-                }
-            }
-            let saved_digest = match saved_entry {
-                Some(e) if use_hot => e.pass_digest,
-                Some(e) => e.global_pass_digest,
-                None => 0,
+        }
+        let saved_digest = match saved_entry {
+            Some(e) if use_hot => e.pass_digest,
+            Some(e) => e.global_pass_digest,
+            None => 0,
+        };
+        if has_any_pass_bump || saved_digest != 0 {
+            let quad_bit = if primary_variant == VARIANT_QUAD_MASKED {
+                FEAT_USED_QUAD_MASK
+            } else {
+                0
             };
-            if has_any_pass_bump || saved_digest != 0 {
-                let quad_bit = if primary_variant == VARIANT_QUAD_MASKED {
-                    FEAT_USED_QUAD_MASK
-                } else {
-                    0
-                };
-                let features = match saved_entry {
-                    Some(e) if (e.used_features & FEAT_STATIC_V3) != 0 => e.used_features | sb | quad_bit,
-                    other => {
-                        let static_f = if !s.container.is_empty() {
-                            classify_container_static(&s.container, primary_variant == VARIANT_QUAD_MASKED)
-                        } else {
-                            ALL_CAPABILITY_BITS
-                        };
-                        let merged = other.map_or(0, |e| e.used_features) | static_f | sb | quad_bit;
-                        if !s.container.is_empty() {
-                            pending_static_updates.push(((h, primary_variant), merged, rules_hash8(&s.container)));
-                        }
-                        merged
+            let features = match saved_entry {
+                Some(e) if (e.used_features & FEAT_STATIC_V3) != 0 => e.used_features | sb | quad_bit,
+                other => {
+                    let static_f = if !s.container.is_empty() {
+                        classify_container_static(&s.container, primary_variant == VARIANT_QUAD_MASKED)
+                    } else {
+                        ALL_CAPABILITY_BITS
+                    };
+                    let merged = other.map_or(0, |e| e.used_features) | static_f | sb | quad_bit;
+                    if !s.container.is_empty() {
+                        let rhash = computed_rules.unwrap_or_else(|| rules_hash8(&s.container));
+                        pending_static_updates.push(((h, primary_variant), merged, rhash));
                     }
-                };
-                let want_digest = if use_hot {
-                    effective_pass_digest(features, true)
-                } else {
-                    feature_version_digest(features, &PASS_VERSION)
-                };
-                if want_digest != saved_digest {
-                    dirty = true;
-                    break;
+                    merged
                 }
+            };
+            let want_digest = if use_hot {
+                effective_pass_digest(features, true)
+            } else {
+                feature_version_digest(features, &PASS_VERSION)
+            };
+            if want_digest != saved_digest {
+                dirty = true;
+                break;
             }
         }
+    }
 
-        if !dirty && (any_root_bump || rt.has_saved_global_nonzero.load(Relaxed)) {
-            if let Some(key) = hex16(key_hex) {
-                let saved_root = disk.pipelines.get(&key).copied();
-                let saved_rd = saved_root.map_or(0, |e| e.root_digest);
-                let root_feats = match saved_root {
-                    Some(e) => e.used_root_features,
-                    None => {
-                        let mut rf = 0u32;
-                        for s in shaders {
-                            rf |= root_stage_bit_of_name(s.stage);
-                        }
-                        rf | ROOT_HAS_STATIC_SAMPLERS | ROOT_USES_SLOT_STRIDES | ROOT_USES_SLOT_SHIFTS
-                    }
-                };
-                let want_rd = root_version_digest(root_feats, &ROOT_VERSION);
-                if want_rd != saved_rd {
-                    dirty = true;
+    if !dirty && (any_root_bump || rt.has_saved_global_nonzero.load(Relaxed)) && pip_key.is_some() {
+        let saved_rd = saved_root.map_or(0, |e| e.root_digest);
+        let root_feats = match saved_root {
+            Some(e) => e.used_root_features,
+            None => {
+                let mut rf = 0u32;
+                for s in shaders {
+                    rf |= root_stage_bit_of_name(s.stage);
                 }
+                rf | ROOT_HAS_STATIC_SAMPLERS | ROOT_USES_SLOT_STRIDES | ROOT_USES_SLOT_SHIFTS
             }
+        };
+        let want_rd = root_version_digest(root_feats, &ROOT_VERSION);
+        if want_rd != saved_rd {
+            dirty = true;
         }
     }
 
@@ -1281,9 +1348,11 @@ pub(crate) fn is_pipeline_dirty(
         let mut guard = rt.index.lock().unwrap_or_else(|e| e.into_inner());
         for (k, merged_features, rhash) in pending_static_updates {
             let entry = guard.0.shaders.entry(k).or_default();
-            if entry.used_features != merged_features || entry.rules_hash != rhash {
-                entry.used_features = merged_features;
-                if entry.rules_hash == [0u8; 8] {
+            let next_features = entry.used_features | merged_features;
+            let update_rules = entry.rules_hash == [0u8; 8] && rhash != [0u8; 8];
+            if entry.used_features != next_features || update_rules {
+                entry.used_features = next_features;
+                if update_rules {
                     entry.rules_hash = rhash;
                 }
                 guard.1 = true;

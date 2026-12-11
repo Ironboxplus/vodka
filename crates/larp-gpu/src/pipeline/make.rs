@@ -141,20 +141,22 @@ impl Pending {
         // over undescribed (no shader translation, no root signature). A draw
         // asking for it since makes it now; one asking later finds it released.
         let compute_stage = self.computes();
+        let offline = OFFLINE_PREWARM.load(Ordering::Relaxed);
         let is_hot_tier = compute_stage
             || self.hot_tier.load(Ordering::Relaxed)
             || self.base.is_some()
             || self.asked.load(Ordering::Relaxed) != u64::MAX;
-        if is_hot_tier {
+        if is_hot_tier && !offline {
             super::incremental::mark_hot_shaders(&self.shaders);
         }
-        let warming = !compute_stage && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let dirty = super::incremental::is_pipeline_dirty(
-            &self.key,
-            &self.shaders,
-            self.base.is_some(),
-            is_hot_tier,
-        );
+        let warming = (!compute_stage || offline) && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let dirty = warming
+            && super::incremental::is_pipeline_dirty(
+                &self.key,
+                &self.shaders,
+                self.base.is_some(),
+                is_hot_tier,
+            );
         let expected = if warming { super::manifest::expected(&self.key) } else { None };
         let on_disk = expected.as_deref().is_some_and(super::blobs::on_disk);
         let early_cutoff = dirty
@@ -208,7 +210,7 @@ impl Pending {
                 if made.is_some() || passed {
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
                     record_root();
-                } else if !checked {
+                } else if !checked || dirty {
                     super::manifest::forget(&self.key);
                 }
                 (made, passed)
@@ -237,7 +239,7 @@ impl Pending {
             return;
         };
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let keep = made.is_none() || (compute && !offline) || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -1108,8 +1110,12 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     if !lazy_pipelines() && should_eager_queue(&p) {
-        p.hot_tier.store(true, Ordering::Relaxed);
-        super::incremental::mark_hot_shaders(&p.shaders);
+        let drawn = drawn_history();
+        let genuinely_hot = p.computes() || p.base.is_some() || drawn.contains(p.key());
+        if genuinely_hot {
+            p.hot_tier.store(true, Ordering::Relaxed);
+            super::incremental::mark_hot_shaders(&p.shaders);
+        }
         queue(&p);
     }
     p
@@ -1133,6 +1139,14 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// creations do.
 static OFFLINE_PREWARM: AtomicBool = AtomicBool::new(false);
 static OFFLINE_PREWARM_ALL: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_offline_prewarm() -> bool {
+    OFFLINE_PREWARM.load(Ordering::Relaxed)
+}
+
+pub(crate) fn listed_complete_and_unheld() -> bool {
+    LISTED_QUEUED.load(Ordering::Acquire) && !holding_input()
+}
 
 /// Marks a cold pipeline already clean & on disk as warmed without queueing it.
 fn try_mark_cold_warm(p: &Arc<Pending>) -> bool {
@@ -1163,7 +1177,7 @@ pub(crate) fn prewarm_offline(all: bool) -> Result<u64, String> {
     OFFLINE_PREWARM.store(true, Ordering::Relaxed);
     OFFLINE_PREWARM_ALL.store(all, Ordering::Relaxed);
     listed();
-    while !LISTED_QUEUED.load(Ordering::Relaxed) {
+    while !LISTED_QUEUED.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(25));
     }
     // Wait until every queued pipeline finishes compiling, checkpointing the
@@ -1209,29 +1223,29 @@ pub(crate) fn prewarm_offline(all: bool) -> Result<u64, String> {
 
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
-    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+    // Initialize manifest + incremental index synchronously before returning
+    // to `created()` so no worker or title thread ever runs with uninitialized
+    // `MANIFEST` / `incremental::STATE`.
+    super::manifest::load();
+    let offline = OFFLINE_PREWARM.load(Ordering::Relaxed);
+    let prewarm_mode = if offline && OFFLINE_PREWARM_ALL.load(Ordering::Relaxed) {
+        super::incremental::PrewarmMode::All
+    } else if offline && std::env::var_os("LARP_PREWARM_MODE").is_none() {
+        super::incremental::PrewarmMode::Hot
+    } else {
+        super::incremental::prewarm_mode(false)
+    };
+    super::incremental::set_promote_all(prewarm_mode == super::incremental::PrewarmMode::All);
+
+    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
         let began = Instant::now();
-        // Before any listed pipeline is queued: those it names with a blob on
-        // disk are passed over undescribed (`Pending::make`).
-        super::manifest::load();
-        let prewarm_mode = if OFFLINE_PREWARM.load(Ordering::Relaxed)
-            && std::env::var_os("LARP_PREWARM_MODE").is_none()
-        {
-            if OFFLINE_PREWARM_ALL.load(Ordering::Relaxed) {
-                super::incremental::PrewarmMode::All
-            } else {
-                super::incremental::PrewarmMode::Hot
-            }
-        } else {
-            super::incremental::prewarm_mode(false)
-        };
-        super::incremental::set_promote_all(prewarm_mode == super::incremental::PrewarmMode::All);
         let list = super::created::list();
         let containers = super::created::containers();
         let with_variant = super::created::quads();
-        let drawn_set = if prewarm_mode == super::incremental::PrewarmMode::Hot {
-            let d = super::created::drawn();
-            if d.is_empty() { None } else { Some(d) }
+        let drawn_raw = super::created::drawn();
+        let has_drawn = !drawn_raw.is_empty();
+        let drawn_set = if prewarm_mode == super::incremental::PrewarmMode::Hot && has_drawn {
+            Some(&drawn_raw)
         } else {
             None
         };
@@ -1240,6 +1254,7 @@ fn listed() {
             .filter(|listed| with_variant.contains(&listed.key()))
             .filter_map(|listed| Some(listed.graphics()?.target_set()))
             .collect();
+        let mut genuine_hot_shaders: HashSet<u64> = HashSet::new();
         let [mut queued, mut variants, mut without_shader, mut cold_warm, mut cold_deferred] = [0u64; 5];
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
@@ -1254,13 +1269,23 @@ fn listed() {
             let graphics = listed.graphics();
             let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
-            let is_hot = prewarm_mode == super::incremental::PrewarmMode::All
-                || p.computes()
+            let genuinely_hot = p.computes()
                 || with_variant.contains(p.key())
-                || drawn_set.as_ref().is_none_or(|d| d.contains(p.key()));
-            if is_hot {
+                || (has_drawn && drawn_raw.contains(p.key()))
+                || p.hot_tier.load(Ordering::Relaxed)
+                || p.asked.load(Ordering::Relaxed) != u64::MAX;
+            if genuinely_hot {
                 p.hot_tier.store(true, Ordering::Relaxed);
-                super::incremental::mark_hot_shaders(&p.shaders);
+                for s in &p.shaders {
+                    if let Some(h) = super::incremental::parse_hash16(&s.hash) {
+                        genuine_hot_shaders.insert(h);
+                    }
+                }
+            }
+            let should_queue = prewarm_mode == super::incremental::PrewarmMode::All
+                || genuinely_hot
+                || drawn_set.is_none();
+            if should_queue {
                 queue(&p);
                 queued += 1;
             } else {
@@ -1275,19 +1300,31 @@ fn listed() {
                         cold_warm += 1;
                     }
                 } else {
-                    if is_dirty {
+                    if is_dirty && p.made.get().is_none() {
                         super::manifest::forget(p.key());
+                        if variant {
+                            super::manifest::forget(&quad_key(p.key()));
+                        }
                     }
                     cold_deferred += 1;
                 }
             }
-            if variant && (is_hot || with_variant.contains(p.key())) {
+            if variant && (should_queue || with_variant.contains(p.key())) {
                 let q = shared(Pending::quad_of(&p));
-                q.hot_tier.store(true, Ordering::Relaxed);
-                super::incremental::mark_hot_shaders(&q.shaders);
+                if genuinely_hot || with_variant.contains(p.key()) {
+                    q.hot_tier.store(true, Ordering::Relaxed);
+                    for s in &q.shaders {
+                        if let Some(h) = super::incremental::parse_hash16(&s.hash) {
+                            genuine_hot_shaders.insert(h);
+                        }
+                    }
+                }
                 queue(&q);
                 variants += 1;
             }
+        }
+        if has_drawn && !genuine_hot_shaders.is_empty() {
+            super::incremental::reconcile_hot_shaders(genuine_hot_shaders);
         }
         tracing::info!(
             listed = list.len(),
@@ -1301,13 +1338,15 @@ fn listed() {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     }
-    progress();
+    if !offline {
+        progress();
+    }
 }
 
 /// Whether [`listed`] has queued all it had.

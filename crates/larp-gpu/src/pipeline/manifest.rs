@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 62] = [
+const RUNTIME_ONLY: [&str; 72] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -83,7 +83,6 @@ const RUNTIME_ONLY: [&str; 62] = [
     "LARP_INCREMENTAL_CACHE",
     "LARP_PREWARM_MODE",
     "LARP_RECOMPILE_TARGETS",
-    "LARP_KEEP_SRV_LAYOUT",
     // Pure runtime / launcher switches that never alter DXIL or D3D12 PSO blobs:
     // keeping them out of `env_identity` ensures `vodka prewarm`, CLI `vodka run`,
     // and `vodka-launcher.exe` share 100% of cached manifests & incremental indexes.
@@ -118,6 +117,19 @@ const RUNTIME_ONLY: [&str; 62] = [
     "LARP_UPSCALER_SCALE",
     "LARP_PIPELINE_WORKERS",
     "LARP_BULK_PHYS_THROTTLE",
+    "LARP_MIP_BIAS",
+    "LARP_IN_WORLD_PIPELINE_WORKERS",
+    "LARP_WAIT_PIPELINES",
+    "LARP_PROMPTS",
+    "LARP_NO_MODS",
+    "LARP_THROTTLE_NV_COMPILER",
+    "LARP_NV_COMPILER_PRIO",
+    // Post-processing strip toggles are hashed via `shader_cache::postfx_asked()`
+    // inside `translation_settings()` (covering both `settings.ini` and env vars).
+    "LARP_DEPTH_OF_FIELD",
+    "LARP_VIGNETTE",
+    "LARP_DARK_EDGES",
+    "LARP_HEAT_HAZE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -212,21 +224,25 @@ fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
 /// the listed pipelines are queued; until then every pipeline is made as
 /// without one). Hashes the executable, on the calling thread.
 pub(crate) fn load() {
-    super::incremental::ensure_loaded();
     if MANIFEST.get().is_some() {
         return;
     }
     let mode = parse_mode(std::env::var_os("LARP_WARM_MANIFEST").as_deref());
     if mode == Mode::Off {
+        super::incremental::ensure_loaded();
         tracing::info!("pipeline warm manifest: off (LARP_WARM_MANIFEST)");
         return;
     }
     let Some(dir) = super::blobs::entries_dir() else {
+        super::incremental::ensure_loaded();
         tracing::debug!("pipeline warm manifest: off, the pipelines' blobs are not kept on disk");
         return;
     };
     let began = std::time::Instant::now();
-    let Some(parts) = parts_now(dir) else { return };
+    let Some(parts) = parts_now(dir) else {
+        super::incremental::ensure_loaded();
+        return;
+    };
     let identity = parts.identity();
     let incremental = super::incremental::enabled();
     let inc_env_ok = if incremental {
@@ -506,7 +522,8 @@ impl Parts {
     }
 
     /// Environment-only identity (everything that changes D3D12 blobs except
-    /// `exe` and `replacements`, which `incremental.rs` tracks per-shader).
+    /// `exe`, `replacements`, and `LARP_SHADER_REPLACE` path, which `incremental.rs`
+    /// tracks per-shader by content via `active_fingerprints()`).
     fn env_identity(&self) -> [u8; IDENTITY] {
         let mut hash = blake3::Hasher::new();
         let mut part = |bytes: &[u8]| {
@@ -521,8 +538,13 @@ impl Parts {
         for module in &self.modules {
             part(module);
         }
-        part(&(self.env.len() as u64).to_le_bytes());
-        for (key, value) in &self.env {
+        let filtered: Vec<&(Vec<u8>, Vec<u8>)> = self
+            .env
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case(b"LARP_SHADER_REPLACE"))
+            .collect();
+        part(&(filtered.len() as u64).to_le_bytes());
+        for (key, value) in filtered {
             part(key);
             part(value);
         }
@@ -532,6 +554,10 @@ impl Parts {
 
 fn parts_without_exe(dir: &Path) -> Parts {
     let _ = crate::host::host();
+    static MODULES: OnceLock<[Vec<u8>; 2]> = OnceLock::new();
+    let modules = MODULES
+        .get_or_init(|| [module("d3d12.dll"), module("D3D12Core.dll")])
+        .clone();
     Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         exe: [0u8; 32],
@@ -540,7 +566,7 @@ fn parts_without_exe(dir: &Path) -> Parts {
         replacements: [0u8; 32],
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
-        modules: [module("d3d12.dll"), module("D3D12Core.dll")],
+        modules,
         env: blob_env(std::env::vars_os()),
     }
 }
@@ -596,6 +622,18 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
                 hash.update(&[0]);
             }
         }
+    }
+    // Fold non-default post-processing strips (`settings.ini` or env vars) into
+    // translation settings without altering the default (all-kept) digest.
+    let strips = crate::shader_cache::postfx_asked();
+    if strips.any() {
+        hash.update(b"postfx");
+        hash.update(&[
+            u8::from(strips.vignette),
+            u8::from(strips.gradient),
+            u8::from(strips.dof),
+            u8::from(strips.heat_haze),
+        ]);
     }
     *hash.finalize().as_bytes()
 }
