@@ -376,6 +376,9 @@ pub(crate) struct Shader {
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
+    /// Synthetic loop-limit escape block (`lower::Lower::abort_block`), preserved
+    /// as `Term::Ret` when `try_fold_mesh_wave32` folds a mesh shader.
+    pub abort_block: Option<usize>,
     main: V,
     pub entry: usize,
 }
@@ -462,6 +465,7 @@ impl Shader {
             wave_size: None,
             lds_dwords: 0,
             lds: None,
+            abort_block: None,
             main,
             entry,
         }
@@ -848,6 +852,37 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// On Wave32 hosts (NVIDIA): folds a 64/96/128-lane mesh shader with no LDS,
+    /// barriers, memory writes, or cross-wave ops into one 32-lane wave iterating
+    /// `threads / 32` passes (`Module::fold_mesh_wave32`).
+    pub(crate) fn try_fold_mesh_wave32(&mut self) -> bool {
+        if !super::host_uses_wave32() {
+            return false;
+        }
+        let Some(mesh) = self.mesh else {
+            return false;
+        };
+        if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() {
+            return false;
+        }
+        if self.wave_size.is_some_and(|w| w != 32) {
+            return false;
+        }
+        let Some([threads, 1, 1]) = self.threads else {
+            return false;
+        };
+        if threads <= 32 || threads % 32 != 0 || threads > 128 {
+            return false;
+        }
+        let passes = threads / 32;
+        if self.m.fold_mesh_wave32(passes, self.t.i32, self.abort_block) {
+            self.threads = Some([32, 1, 1]);
+            true
+        } else {
+            false
+        }
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
@@ -887,6 +922,9 @@ impl Shader {
                 self.flags |= flags::WAVE_OPS;
             }
         }
+        // After clean-up passes and before metadata/PSV0, which name the group size
+        // the 1-Wave32 mesh fold may shrink from 64/96/128 to 32.
+        self.try_fold_mesh_wave32();
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1452,5 +1490,92 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn mesh_fold_handles_abort_block_intra_wave32_and_uniform_exact_counts() {
+        use crate::emit::bitcode::pred;
+        use crate::emit::container::SigElement;
+        use crate::emit::lower::TEST_HOST_WAVE32;
+
+        struct Wave32Guard(Option<bool>);
+        impl Drop for Wave32Guard {
+            fn drop(&mut self) {
+                TEST_HOST_WAVE32.set(self.0);
+            }
+        }
+        let _w32 = Wave32Guard(TEST_HOST_WAVE32.replace(Some(true)));
+
+        let make_mesh = |with_abort: bool, with_ballot: bool, dynamic_counts: bool| -> Shader {
+            let mut s = Shader::new(false);
+            s.mesh = Some(Mesh {
+                max_vertices: 128,
+                max_primitives: 64,
+                topology: 2,
+            });
+            s.threads = Some([128, 1, 1]);
+            s.outputs.push(SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            });
+            let (i32t, voidt) = (s.t.i32, s.t.void);
+            let b0 = s.entry;
+            let (v_cnt, p_cnt) = if dynamic_counts {
+                let c_max_v = s.m.i32(128);
+                let c_max_p = s.m.i32(64);
+                let c_64 = s.m.i32(64);
+                let v_in = s.m.cmp(b0, pred::IULT, c_64, c_max_v);
+                let v_sel = s.m.select(b0, v_in, c_64, c_max_v);
+                (v_sel, c_max_p)
+            } else {
+                (s.m.i32(128), s.m.i32(64))
+            };
+            s.op(b0, "setMeshOutputCounts", Attr::NoUnwind, voidt, 168, &[v_cnt, p_cnt]);
+            let tid = s.op(b0, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            let zero = s.m.i32(0);
+            let cond = s.m.cmp(b0, pred::EQ, tid, zero);
+            let body = s.m.new_block();
+            if with_abort {
+                let abort = s.m.new_block();
+                s.m.terminate(abort, Term::Ret);
+                s.abort_block = Some(abort);
+                s.m.terminate(b0, Term::CondBr(cond, abort, body));
+            } else {
+                let early = s.m.new_block();
+                s.m.terminate(early, Term::Ret);
+                s.m.terminate(b0, Term::CondBr(cond, early, body));
+            }
+            if with_ballot {
+                let t = s.m.bool(true);
+                let u4 = s.m.named_struct("dx.types.uint4", vec![i32t, i32t, i32t, i32t]);
+                let _ = s.op(body, "waveActiveBallot", Attr::ReadOnly, u4, 116, &[t]);
+                s.flags |= super::flags::WAVE_OPS;
+            }
+            let zero_f = s.m.f32(0.0);
+            let zero_i8 = s.m.i8(0);
+            s.op(body, "storeVertexOutput.f32", Attr::NoUnwind, voidt, 171, &[zero, zero, zero_i8, zero_f, tid]);
+            s.m.terminate(body, Term::Ret);
+            s
+        };
+
+        let mut ok_const = make_mesh(true, true, false);
+        assert!(ok_const.try_fold_mesh_wave32());
+        assert_eq!(ok_const.threads, Some([32, 1, 1]));
+
+        let mut ok_exact = make_mesh(true, true, true);
+        assert!(ok_exact.try_fold_mesh_wave32());
+        assert_eq!(ok_exact.threads, Some([32, 1, 1]));
+
+        let mut refused = make_mesh(false, true, false);
+        assert!(!refused.try_fold_mesh_wave32());
+        assert_eq!(refused.threads, Some([128, 1, 1]));
     }
 }
