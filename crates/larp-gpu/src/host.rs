@@ -3153,6 +3153,17 @@ fn heap_scatter_on() -> bool {
     })
 }
 
+fn heap_scatter_min(coalesced: bool) -> usize {
+    static MIN: OnceLock<Option<usize>> = OnceLock::new();
+    let asked = *MIN.get_or_init(|| {
+        std::env::var("LARP_HEAP_SCATTER_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.max(1))
+    });
+    asked.unwrap_or(if coalesced { 16 } else { 64 })
+}
+
 impl HeapScatter {
     fn init(host: &Host) -> Option<Self> {
         let made = (|| -> windows::core::Result<Self> {
@@ -7203,7 +7214,7 @@ impl Host {
         copies: &[CopyUp<&ID3D12Resource>],
         prelude: Option<&mut PreludeSends>,
     ) -> bool {
-        if copies.len() < 64 || !heap_scatter_on() {
+        if copies.len() < heap_scatter_min(prelude.is_some()) || !heap_scatter_on() {
             return false;
         }
         let dst = copies[0].to;
@@ -7498,11 +7509,11 @@ impl Host {
     /// (`crate::texevents::hold`); then the held slots whose texture's
     /// copy now runs before every list that may read them, or whose texture
     /// left the registry.
-    fn texture_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
+    fn texture_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>, split_continuation: bool) {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        self.mips_send(number, coalesce.as_deref_mut());
+        self.mips_send(number, coalesce.as_deref_mut(), split_continuation);
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained, coalesce);
         }
@@ -7514,6 +7525,9 @@ impl Host {
                 crate::texevents::tried(handle);
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
+        }
+        if split_continuation {
+            return;
         }
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
@@ -7648,11 +7662,14 @@ impl Host {
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
-    fn mips_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
+    fn mips_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>, split_continuation: bool) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
-        // The kept textures' look at the card's memory, once a submission.
-        crate::mips::submission();
+        // The kept textures' look at the card's memory, once per title submission
+        // (group 0 already ran it for a `sendprep` split).
+        if !split_continuation {
+            crate::mips::submission();
+        }
         let ops = crate::mips::take();
         if ops.is_empty() {
             return;
@@ -9985,15 +10002,21 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
+        let split_continuation = sendprep::is_continuation();
         crate::submitzones::to(crate::submitzones::Place::Sweep);
-        tick();
+        if !split_continuation {
+            tick();
+        }
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if sweepfree::enabled() {
+        if split_continuation {
+            // Group 0 of this `sendprep` split already swept microseconds ago
+            // under the same submission lock.
+        } else if sweepfree::enabled() {
             sweepfree::sweep();
         } else if !behind {
             sweep();
@@ -10018,7 +10041,9 @@ impl Host {
         // lists that may read them run.
         crate::descriptor::make_waiting();
         // The title's freed view slots whose lists have finished go back to its pool.
-        crate::slotfree::send();
+        if !split_continuation {
+            crate::slotfree::send();
+        }
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
@@ -10328,7 +10353,7 @@ impl Host {
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission, prelude_sends.as_mut());
+        self.texture_send(this_submission, prelude_sends.as_mut(), split_continuation);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.

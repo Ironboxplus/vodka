@@ -1342,6 +1342,42 @@ impl HostHeap {
         true
     }
 
+    /// Makes every title slot that still shows one of `resources` (host
+    /// resources by address) a neutral or null view, as [`HostHeap::unmake`]
+    /// does, and lets the resource go: for host copies of objects the title
+    /// ended whose slots it neither freed nor wrote again
+    /// (`crate::poolheap` `second`). How many slots.
+    pub(crate) fn unmake_showing(&self, resources: &std::collections::HashSet<usize>) -> u32 {
+        use windows::core::Interface;
+        let shows = |index: u32| {
+            self.kept.get(index as usize).is_some_and(|k| {
+                k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| resources.contains(&(kept.as_raw() as usize)))
+            })
+        };
+        let mut n = 0;
+        for index in 0..self.count {
+            if !shows(index) {
+                continue;
+            }
+            // As every making: the record's lock over the judgement and the
+            // change, and the slot looked at again under it.
+            let mut made = self.made.lock(index);
+            if !shows(index) {
+                continue;
+            }
+            if made.get() == 0 {
+                // Made from no record, and still holding: a plain null.
+                null_view(self.cpu(index));
+                self.set_shift(index, 0);
+                self.keep(index, None);
+            } else {
+                self.unmake(&mut made, index);
+            }
+            n += 1;
+        }
+        n
+    }
+
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())

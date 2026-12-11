@@ -390,13 +390,15 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
+    let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+    crate::cardmem::govern(groups);
+    crate::poolheap::second();
     let force_info = mem_log_enabled();
     if !force_info && !tracing::enabled!(tracing::Level::DEBUG) {
         return;
     }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
-    let groups = crate::host::host().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;

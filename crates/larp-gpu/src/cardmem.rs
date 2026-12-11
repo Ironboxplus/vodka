@@ -213,9 +213,172 @@ pub fn ask_texture_drop(levels: u32) {
 const MOST_TEXTURE_DROP: u32 = 2;
 
 /// The levels below the title's choice; read at every band the title
-/// chooses.
+/// chooses: the player's, and those the layer takes off itself while the
+/// card's memory is past its budget ([`govern`]).
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    (TEXTURE_DROP.load(Relaxed) + SHED.load(Relaxed)).min(u64::from(MOST_TEXTURE_DROP)) as u32
+}
+
+/// The levels the layer takes off the streamed textures by itself, past the
+/// player's ([`govern`]).
+static SHED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether [`govern`] acts: the player's choice ([`ask_shed`]), off unless
+/// asked for.
+static SHED_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The player's choice (`larp_game::settings` `Target::TextureAuto`, the
+/// `texture_auto` option or `LARP_CARD_SHED`): whether the layer takes
+/// levels off the streamed textures by itself while the card's memory is
+/// past its budget ([`govern`]). Turned off, what it took off comes back.
+pub fn ask_shed(on: bool) {
+    SHED_ASKED.store(on, Relaxed);
+    if !on {
+        SHED.store(0, Relaxed);
+    }
+}
+
+/// What the system moved to the PC's memory before it counts as a spill:
+/// the runtime's and the driver's own share there moves by less.
+const SPILL_LEAST: u64 = 512 << 20;
+/// How long the use is past the budget before a level is taken off, and how
+/// long after one before the next: the title drops levels through its own
+/// jobs, over seconds, and slower at the frame rate a spill leaves.
+const OVER_FOR: Duration = Duration::from_secs(3);
+const STEP_EVERY: Duration = Duration::from_secs(20);
+/// The room under the target, and how long it has held, before a level
+/// taken off is given back; and how soon after that a new spill says the
+/// room was not there, so nothing more is given back in this run.
+const RESTORE_ROOM: u64 = 1 << 30;
+const UNDER_FOR: Duration = Duration::from_secs(120);
+const RELAPSE: Duration = Duration::from_secs(90);
+
+/// [`govern`]'s state between its looks.
+struct Govern {
+    /// The least seen of the PC's shared memory in use that no pool of the
+    /// layer's names (`u64::MAX`: none seen): what is there by itself.
+    base: u64,
+    over_since: Option<Instant>,
+    under_since: Option<Instant>,
+    stepped: Option<Instant>,
+    restored: Option<Instant>,
+    locked: bool,
+    said_none_left: bool,
+}
+
+static GOVERN: Mutex<Govern> = Mutex::new(Govern {
+    base: u64::MAX,
+    over_since: None,
+    under_since: None,
+    stepped: None,
+    restored: None,
+    locked: false,
+    said_none_left: false,
+});
+
+/// Whether the card's memory is past what it holds: the use is over the
+/// budget, or it is at the target and the system has moved `spilled` bytes
+/// of it to the PC's memory. The second is the state a run stays in: what
+/// the system moved off the card is no longer in the card's count, so that
+/// count sits just under the budget while frames take a second each.
+fn past_budget(f: Figures, spilled: u64) -> bool {
+    f.used > f.budget || (f.used >= f.target() && spilled > SPILL_LEAST)
+}
+
+/// Once a second (`crate::hostmem` `second`), with the system's figures of
+/// both memory groups: while the card's memory is past its budget
+/// ([`past_budget`]) the streamed textures are asked a level coarser, then
+/// another ([`texture_drop`]; the title sheds them through its own jobs),
+/// so that the use comes back under the budget and the system brings back
+/// what it moved off the card. Without this nothing gave anything up once
+/// the use was over: the caches were long dropped, the title's demand is
+/// the title's, and the run stayed at a frame a second until it was closed.
+/// A level is given back after [`UNDER_FOR`] with [`RESTORE_ROOM`] to
+/// spare, once; a spill soon after that keeps the rest for the run. Only
+/// where the player asked for it ([`ask_shed`]).
+pub(crate) fn govern(groups: Option<[[u64; 4]; 2]>) {
+    if !SHED_ASKED.load(Relaxed) {
+        return;
+    }
+    let Some([own, shared]) = groups else { return };
+    let asked = ASKED.load(Relaxed);
+    let f = Figures { budget: if asked == 0 { own[0] } else { own[0].min(asked) }, system: own[0], used: own[1] };
+    let named = crate::hostmem::now().total(crate::hostmem::Place::Pc);
+    let unnamed = shared[1].saturating_sub(named);
+    let mut g = GOVERN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.base = g.base.min(unnamed);
+    let spilled = unnamed - g.base;
+    let now = Instant::now();
+    let mb = |b: u64| b >> 20;
+    if past_budget(f, spilled) {
+        g.under_since = None;
+        if g.over_since.is_none() {
+            g.over_since = Some(now);
+            if g.restored.is_some_and(|r| now.duration_since(r) < RELAPSE) {
+                g.locked = true;
+            }
+            tracing::warn!(
+                "card memory: past the budget: {} MB in use on the card of a budget of {} MB, and about {} MB the system \
+                 moved to the PC's memory",
+                mb(f.used),
+                mb(f.budget),
+                mb(spilled)
+            );
+        }
+        let since = g.over_since.unwrap_or(now);
+        if now.duration_since(since) < OVER_FOR || g.stepped.is_some_and(|s| now.duration_since(s) < STEP_EVERY) {
+            return;
+        }
+        let (player, shed) = (TEXTURE_DROP.load(Relaxed), SHED.load(Relaxed));
+        if player + shed < u64::from(MOST_TEXTURE_DROP) {
+            SHED.store(shed + 1, Relaxed);
+            g.stepped = Some(now);
+            tracing::warn!(
+                "card memory: still past the budget ({} of {} MB, about {} MB moved off the card): streamed textures \
+                 now {} levels below the title's choice until there is room again (the texture_auto option)",
+                mb(f.used),
+                mb(f.budget),
+                mb(spilled),
+                player + shed + 1
+            );
+        } else if !g.said_none_left {
+            g.said_none_left = true;
+            tracing::warn!(
+                "card memory: still past the budget ({} of {} MB, about {} MB moved off the card) with the streamed \
+                 textures at their coarsest: nothing more of the layer's can be given up",
+                mb(f.used),
+                mb(f.budget),
+                mb(spilled)
+            );
+        }
+        return;
+    }
+    if g.over_since.take().is_some() {
+        g.said_none_left = false;
+        tracing::info!(
+            "card memory: back under the budget: {} of {} MB on the card, about {} MB still in the PC's memory",
+            mb(f.used),
+            mb(f.budget),
+            mb(spilled)
+        );
+    }
+    if SHED.load(Relaxed) == 0 || g.locked || f.used + RESTORE_ROOM > f.target() || spilled > SPILL_LEAST / 2 {
+        g.under_since = None;
+        return;
+    }
+    let since = *g.under_since.get_or_insert(now);
+    if now.duration_since(since) >= UNDER_FOR {
+        let shed = SHED.load(Relaxed) - 1;
+        SHED.store(shed, Relaxed);
+        (g.restored, g.under_since) = (Some(now), None);
+        tracing::info!(
+            "card memory: {} MB to spare under the target for {} s: streamed textures back to {} levels below the \
+             title's choice",
+            mb(f.target() - f.used),
+            UNDER_FOR.as_secs(),
+            TEXTURE_DROP.load(Relaxed) + shed
+        );
+    }
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -300,11 +463,7 @@ fn placement_room() -> u64 {
 /// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        });
+        std::sync::LazyLock::new(|| parse_alias_share_override(std::env::var_os("LARP_ALIAS_SHARE").as_deref()));
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -312,6 +471,16 @@ pub(crate) fn share_pool() -> bool {
         Some(&share) => share,
         None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
     })
+}
+
+/// Parses `LARP_ALIAS_SHARE` using shared switch words (case-insensitive,
+/// surrounding whitespace ignored; `larpcity/larp#5653`).
+fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    match larp_core::switch::word_in("LARP_ALIAS_SHARE", value, &["1", "true", "on", "yes", "0", "false", "off", "no"]) {
+        Some("1" | "true" | "on" | "yes") => Some(true),
+        Some("0" | "false" | "off" | "no") => Some(false),
+        _ => None,
+    }
 }
 
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
@@ -435,6 +604,19 @@ mod tests {
             assert_eq!(placement_cap(budget, true), budget / 10 * 8, "budget {} MB", budget >> 20);
             assert_eq!(placement_cap(budget, false), budget / 10 * 8);
         }
+    }
+
+    #[test]
+    fn a_spill_is_past_the_budget_though_the_cards_count_is_under_it() {
+        let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: EIGHT_GB_BUDGET + 1 };
+        assert!(past_budget(f, 0), "over the budget by the card's own count");
+        // The state a run stays in: the count just under the budget, the rest moved off.
+        let f = Figures { used: EIGHT_GB_BUDGET - (64 << 20), ..f };
+        assert!(past_budget(f, 2 * GIB));
+        assert!(!past_budget(f, SPILL_LEAST), "the runtime's own share of the PC's memory is no spill");
+        // With room on the card, what lies in the PC's memory was placed there.
+        let f = Figures { used: 4 * GIB, ..f };
+        assert!(!past_budget(f, 2 * GIB));
     }
 
     #[test]

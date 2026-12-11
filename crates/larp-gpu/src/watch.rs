@@ -673,6 +673,9 @@ pub(crate) fn ask_ahead_done() {
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let _zone = larp_tracy::zone!("write watch: one asking");
     ask_once_end();
+    if ranges.is_empty() {
+        return;
+    }
     let covered = ask_ahead_ranges(ranges, true);
     let final_now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
     let mut ahead = AHEAD.write().unwrap_or_else(|e| e.into_inner());

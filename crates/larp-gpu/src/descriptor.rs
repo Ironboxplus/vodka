@@ -311,6 +311,32 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// Makes null every host slot, in every shader-visible heap, that still
+/// shows one of `resources` (host resources by address), and lets the
+/// resource go (`host::HostHeap::unmake_showing`). How many slots.
+///
+/// [`view_slot_returning`] does this for a slot the title frees; this is
+/// for the slots it neither frees nor writes again. After a change of its
+/// settings some hundred of them still showed render-size targets the title
+/// had ended, and each held its target, and through it the whole heap the
+/// alias pool's host copies shared (`crate::poolheap`): 1.2 to 1.5 GB more
+/// at every change, for the run.
+pub(crate) fn unmake_showing(resources: &std::collections::HashSet<usize>) -> u32 {
+    if resources.is_empty() {
+        return 0;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut n = 0;
+    for &(_, _, heap) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped, which
+        // takes the lock held here).
+        if let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get() {
+            n += host.unmake_showing(resources);
+        }
+    }
+    n
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
@@ -1049,11 +1075,13 @@ static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
 
 /// Textures given their host copy since [`make_waiting`] last ran.
 static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static MADE_LATE_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Textures the title fills and has stated written whose view a slot made
 /// inside a submission's drain was found to hold, with no host copy
 /// ([`stated_late`]): the next submission makes their copies.
 static STATED_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static STATED_LATE_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A slot made inside a submission's drain holds a view of `resource`, a
 /// texture the title fills and has stated written, which has no host copy.
@@ -1065,7 +1093,9 @@ static STATED_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::ne
 /// stated written before the slot was waiting: that statement found no slot
 /// (`host::HostHeap::mirror_by`).
 pub(crate) fn stated_late(resource: usize) {
-    STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()).push(resource);
+    let mut q = STATED_LATE.lock().unwrap_or_else(|e| e.into_inner());
+    q.push(resource);
+    STATED_LATE_ANY.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether slots wait for the host copy of texture `resource` ([`WAITING`]).
@@ -1110,10 +1140,9 @@ pub(crate) fn makings_line() {
 /// Title texture `resource` was given its host copy (called under that
 /// texture's own lock: nothing else is locked here).
 pub(crate) fn texture_made(resource: usize) {
-    MADE_LATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(resource);
+    let mut q = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+    q.push(resource);
+    MADE_LATE_ANY.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// The slot at `handle` was written with a view of texture `resource`,
@@ -1146,17 +1175,40 @@ fn wait_for(resource: usize, handle: u64) {
 pub(crate) fn make_waiting() {
     // The copies a drain left to this submission ([`stated_late`]), first:
     // each making notes its texture made, for the slots below.
-    let stated = std::mem::take(&mut *STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in stated {
-        crate::resource::host_copy_stated(resource as This);
+    if STATED_LATE_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        let stated = {
+            let mut q = STATED_LATE.lock().unwrap_or_else(|e| e.into_inner());
+            STATED_LATE_ANY.store(false, std::sync::atomic::Ordering::Release);
+            std::mem::take(&mut *q)
+        };
+        for resource in stated {
+            crate::resource::host_copy_stated(resource as This);
+        }
     }
-    let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in made {
-        let handles = WAITING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&resource);
-        for handle in handles.into_iter().flatten() {
+    if !MADE_LATE_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let made = {
+        let mut q = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+        MADE_LATE_ANY.store(false, std::sync::atomic::Ordering::Release);
+        std::mem::take(&mut *q)
+    };
+    if made.is_empty() {
+        return;
+    }
+    // Single lock acquisition for the entire `made` batch instead of locking
+    // `WAITING` once per resource.
+    let pending: Vec<(usize, Vec<u64>)> = {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        if waiting.is_empty() {
+            return;
+        }
+        made.into_iter()
+            .filter_map(|resource| waiting.remove(&resource).map(|handles| (resource, handles)))
+            .collect()
+    };
+    for (resource, handles) in pending {
+        for handle in handles {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
             // texture without a host copy must go on waiting).

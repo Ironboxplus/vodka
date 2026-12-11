@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 72] = [
+const RUNTIME_ONLY: [&str; 87] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -124,6 +124,23 @@ const RUNTIME_ONLY: [&str; 72] = [
     "LARP_NO_MODS",
     "LARP_THROTTLE_NV_COMPILER",
     "LARP_NV_COMPILER_PRIO",
+    // Host memory / alias-pool / submission-gap / BCPack runtime switches:
+    // never alter DXIL or D3D12 PSO blobs.
+    "LARP_ALIAS_SHARE",
+    "LARP_ALIAS_OVERLAP_LIMIT",
+    "LARP_ALIAS_LET_GO",
+    "LARP_RESIDENCY_ALIAS_POOL",
+    "LARP_CARD_SHED",
+    "LARP_TEXTURE_DETAIL",
+    "LARP_BCPACK_OLD_BC7",
+    "LARP_BUF_HEAP_MB",
+    "LARP_OPT_FEED_UNLOCKED",
+    "LARP_SEND_AS_PREPARED",
+    "LARP_SEND_AS_PREPARED_PARTS",
+    "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+    "LARP_HEAP_SCATTER",
+    "LARP_HEAP_SCATTER_MIN",
+    "LARP_COALESCE_SENDS",
     // Post-processing strip toggles are hashed via `shader_cache::postfx_asked()`
     // inside `translation_settings()` (covering both `settings.ini` and env vars).
     "LARP_DEPTH_OF_FIELD",

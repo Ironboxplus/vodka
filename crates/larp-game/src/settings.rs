@@ -52,6 +52,10 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// Whether the layer takes the streamed textures a level or two coarser
+    /// by itself while the card's memory is past its budget
+    /// (`larp_gpu::cardmem` `ask_shed`): 0 off, 1 on.
+    TextureAuto,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
@@ -91,6 +95,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::TextureAuto => Some("off"),
             Target::FirstPerson => Some("off"),
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
@@ -113,6 +118,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::TextureAuto
             | Target::FirstPerson
             | Target::ScreenEffect(_)
             | Target::DisplayMode
@@ -513,6 +519,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "texture_auto",
+        page: Page::Picture,
+        label: "Lower texture detail when VRAM runs out",
+        about: "While the card's memory is past its budget, streamed textures go one level coarser, then a second, and come back after two minutes with room to spare. Without it a card that fills (8 GB at high settings) can fall to a few frames a second until the game is restarted.",
+        target: Target::TextureAuto,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_CARD_SHED"),
     },
     Setting {
         key: "depth_of_field",

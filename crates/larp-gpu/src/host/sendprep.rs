@@ -25,8 +25,9 @@ const REPORT: u8 = 1;
 const LIVE: u8 = 2;
 
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
-/// Defaults to 512 on <=12T CPUs to avoid over-splitting into 6-8 submits/frame
-/// while CPU-bound, and 256 on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
+/// Defaults to 256 on <=12T CPUs and 96 on >12T CPUs so medium-heavy multi-list
+/// calls early-submit Group 0 to the GPU while the CPU prepares Group 1+
+/// (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
 fn min_weight() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
@@ -35,7 +36,7 @@ fn min_weight() -> u64 {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| {
                 let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
-                if logical <= 12 { 512 } else { 256 }
+                if logical <= 12 { 256 } else { 96 }
             })
     })
 }
@@ -93,7 +94,7 @@ fn parts() -> usize {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(default)
-            .clamp(2, 3)
+            .clamp(2, 4)
     })
 }
 
@@ -529,6 +530,17 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(ADVANCE_US, advance);
     }
     true
+}
+
+/// True while `Host::submit` is preparing continuation group `g > 0` of a live
+/// `sendprep` split under the same held submission lock: per-call housekeeping
+/// (`sweep`, `slotfree::send`, `mips::submission`, `texevents::lingered`) already
+/// ran for group `0` microseconds earlier and does not need to repeat.
+pub(super) fn is_continuation() -> bool {
+    if mode() != LIVE {
+        return false;
+    }
+    CALL.with(|c| c.borrow().as_ref().is_some_and(|call| call.mode == LIVE && call.group > 0))
 }
 
 /// `Host::submit`, on entry.
