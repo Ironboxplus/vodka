@@ -1166,9 +1166,24 @@ pub(crate) fn prewarm_offline(all: bool) -> Result<u64, String> {
     while !LISTED_QUEUED.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(25));
     }
-    // Wait until every queued pipeline finishes compiling.
+    // Wait until every queued pipeline finishes compiling, checkpointing the
+    // manifest & incremental index every 30 s so interrupted runs lose zero work.
+    let started = Instant::now();
+    let mut last_checkpoint = Instant::now();
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
+        if last_checkpoint.elapsed() >= Duration::from_secs(30) {
+            last_checkpoint = Instant::now();
+            super::blobs::save_created();
+            tracing::info!(
+                done = FINISHED.load(Ordering::Relaxed),
+                remaining = WAITING.load(Ordering::Relaxed),
+                created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
+                elapsed_s = started.elapsed().as_secs(),
+                "pipelines: offline prewarm checkpoint"
+            );
+        }
     }
     HOLD.store(false, Ordering::Relaxed);
     AVAILABLE.notify_all();
@@ -1826,11 +1841,24 @@ pub(crate) fn effective_compile_slots(max_threads: usize, commit_headroom: Optio
     }
 }
 
+/// Whether bulk compile throttling checks physical RAM (`ullAvailPhys`) in
+/// addition to commit headroom (`ullAvailPageFile`). Default ON (`#239`); set
+/// `LARP_BULK_PHYS_THROTTLE=0` to allow full worker concurrency (e.g. 8 threads)
+/// while still keeping the 2 GiB / 3 GiB commit headroom safety guard.
+fn bulk_phys_throttle_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_BULK_PHYS_THROTTLE")
+            .ok()
+            .as_deref()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 /// Issue #129 / #239 / PR #209: during bulk first-time pipeline compilation,
-/// cap extra workers (`worker >= 2`) if Windows commit headroom OR available
-/// physical RAM drops below 2 GiB until both recover above 3 GiB (or bulk
-/// compilation ends), preventing OOM / pagefile thrashing without deadlocking
-/// popped jobs.
+/// cap extra workers (`worker >= 2`) if Windows commit headroom (or available
+/// physical RAM when `LARP_BULK_PHYS_THROTTLE` is on) drops below 2 GiB until
+/// headroom recovers above 3 GiB (or bulk compilation ends).
 fn wait_for_commit_headroom(worker: usize) {
     const RESUME_BYTES: u64 = 3 << 30;
     const SAMPLE_STRIDE: u64 = 8;
@@ -1849,7 +1877,8 @@ fn wait_for_commit_headroom(worker: usize) {
     let Some((mut commit, mut phys)) = avail_memory_headroom() else {
         return;
     };
-    if !already && commit >= COMMIT_LOW_BYTES && phys >= COMMIT_LOW_BYTES {
+    let check_phys = bulk_phys_throttle_on();
+    if !already && commit >= COMMIT_LOW_BYTES && (!check_phys || phys >= COMMIT_LOW_BYTES) {
         return;
     }
     THROTTLED.store(true, Ordering::Relaxed);
@@ -1857,10 +1886,11 @@ fn wait_for_commit_headroom(worker: usize) {
         tracing::warn!(
             avail_commit_mb = commit >> 20,
             avail_phys_mb = phys >> 20,
+            check_phys,
             "host pipeline workers: low Windows memory headroom; throttling bulk compile to 2 workers until memory drains"
         );
     }
-    while (commit < RESUME_BYTES || phys < RESUME_BYTES) && bulk_building() {
+    while (commit < RESUME_BYTES || (check_phys && phys < RESUME_BYTES)) && bulk_building() {
         std::thread::sleep(Duration::from_millis(100));
         match avail_memory_headroom() {
             Some((c, p)) => {
