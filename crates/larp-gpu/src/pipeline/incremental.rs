@@ -293,12 +293,11 @@ pub(crate) fn rules_hash8(container: &[u8]) -> [u8; 8] {
     out
 }
 
-pub(crate) fn combine_shader_outputs(hosts: &[&HostShader]) -> [u8; 16] {
+pub(crate) fn combine_shader_outputs(content_hashes: &[[u8; 16]]) -> [u8; 16] {
     let mut h = blake3::Hasher::new();
     h.update(b"VODKA-PIP-OUT-V1");
-    for host in hosts {
-        let sh = crate::shader_cache::content_hash16(host);
-        h.update(&sh);
+    for sh in content_hashes {
+        h.update(sh);
     }
     let digest = h.finalize();
     let mut out = [0u8; 16];
@@ -1125,12 +1124,17 @@ pub(crate) fn note_shader_translated(
     guard.1 = true;
 }
 
-pub(crate) fn note_pipeline_root(key_hex: &str, stage_names: &[&str], host_shaders: &[&HostShader]) {
+pub(crate) fn note_pipeline_root(
+    key_hex: &str,
+    stage_names: &[&str],
+    host_shaders: &[&HostShader],
+    content_hashes: &[[u8; 16]],
+) {
     let Some(rt) = STATE.get() else { return };
     let Some(key) = hex16(key_hex) else { return };
     let used_root_features = classify_root_features(stage_names, host_shaders);
     let root_digest = root_version_digest(used_root_features, &ROOT_VERSION);
-    let shader_outputs_hash = combine_shader_outputs(host_shaders);
+    let shader_outputs_hash = combine_shader_outputs(content_hashes);
     let next = PipelineRootEntry {
         used_root_features,
         root_digest,
@@ -1174,7 +1178,7 @@ pub(crate) fn try_early_cutoff(
     if want_root_digest != saved_root.root_digest {
         return false;
     }
-    let mut hosts = Vec::with_capacity(shaders.len());
+    let mut content_hashes = Vec::with_capacity(shaders.len());
     for s in shaders {
         let translated = if is_quad && s.stage == "pixel" {
             s.quad_translated()
@@ -1184,12 +1188,17 @@ pub(crate) fn try_early_cutoff(
         let Some(t) = translated else {
             return false;
         };
-        hosts.push(&t.host);
+        let hash = if t.content_hash != [0u8; 16] {
+            t.content_hash
+        } else {
+            crate::shader_cache::content_hash16(&t.host)
+        };
+        content_hashes.push(hash);
     }
-    if hosts.len() != shaders.len() || hosts.is_empty() {
+    if content_hashes.len() != shaders.len() || content_hashes.is_empty() {
         return false;
     }
-    let now_outputs_hash = combine_shader_outputs(&hosts);
+    let now_outputs_hash = combine_shader_outputs(&content_hashes);
     if now_outputs_hash == saved_root.shader_outputs_hash {
         EARLY_CUTOFF_HITS.fetch_add(1, Relaxed);
         true

@@ -229,6 +229,18 @@ fn norm_at(x: i32, y: i32, size: (i32, i32)) -> [f32; 2] {
     [(x as f32 / size.0 as f32).clamp(0.0, 1.0), (y as f32 / size.1 as f32).clamp(0.0, 1.0)]
 }
 
+/// The messages the menus do not take while the title is held for its
+/// pipelines (`larp_gpu::pipeline::holding_input`): a press or a wheel turn
+/// then would queue a pulse, or leave a button held, that presses the title's
+/// buttons once the hold ends. A button pressed then is not held after it;
+/// its release is still taken.
+fn ignored_while_held(message: u32) -> bool {
+    matches!(
+        message,
+        wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN | wm::WM_MOUSEWHEEL
+    )
+}
+
 /// A window message while the mouse is the menus' (`mode` not `None`):
 /// the cursor's position, clicks, drags and the wheel. Returns whether it
 /// was taken (the bindings do not see it).
@@ -237,6 +249,9 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
     ui.sync(mode);
     if mode == UiMode::None {
         return false;
+    }
+    if larp_gpu::pipeline::holding_input() && ignored_while_held(message) {
+        return true;
     }
     let at = ((lparam & 0xffff) as u16 as i16 as i32, ((lparam >> 16) & 0xffff) as u16 as i16 as i32);
     let size = client(hwnd);
@@ -413,6 +428,16 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presses_and_the_wheel_wait_out_the_pipeline_hold_but_releases_do_not() {
+        for down in [wm::WM_LBUTTONDOWN, wm::WM_RBUTTONDOWN, wm::WM_MBUTTONDOWN, wm::WM_XBUTTONDOWN, wm::WM_MOUSEWHEEL] {
+            assert!(ignored_while_held(down));
+        }
+        for other in [wm::WM_LBUTTONUP, wm::WM_RBUTTONUP, wm::WM_MBUTTONUP, wm::WM_XBUTTONUP, wm::WM_MOUSEMOVE] {
+            assert!(!ignored_while_held(other));
+        }
+    }
 
     #[test]
     fn stationary_mouse_does_not_steal_map_cursor_and_pad_yields_it_back() {

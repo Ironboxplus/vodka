@@ -3,7 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -233,7 +233,13 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         return;
     };
     larp_hle::title_wc_heap(base + c.wc_heap_allocator);
-    backbuffer_budget(c, base);
+    let enlarged = enlarge_render_pools(c, base);
+    backbuffer_budget(c, base, enlarged);
+}
+
+/// Only a complete set of checked patches qualifies for Series S DLAA.
+/// Back buffers still need their own budget if any of these steps fail.
+fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {
     // The heap committed as it is used: both entries hooked, or the heap
     // stays the title's own commit (at the size patched below).
     let entries = [
@@ -290,7 +296,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         Ok(table) => table,
         Err(e) => {
             tracing::warn!("hook: alias pool not enlarged: {e}");
-            return;
+            return false;
         }
     };
     // An instruction that addresses the table, aimed at `to`.
@@ -322,7 +328,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
                 let _ = unsafe { larp_loader::patch(base + rva, &new, &old) };
             }
         }
-        return;
+        return false;
     }
     let pages = c
         .alias_pages
@@ -350,6 +356,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         ALIAS_PAGES as usize >> 4,
         c.alias_pages.len()
     );
+    heap == c.wc_heap.len() && pages == c.alias_pages.len()
 }
 
 /// The budget of the block the title's back buffers are carved from, sized
@@ -375,12 +382,21 @@ pub fn capacities(blake3_hex: &str, base: usize) {
 // shortcut: two buffers a set (the title makes three with triple buffering
 // on) of four bytes a pixel, at the size asked for (the title takes the
 // nearest of its listed modes).
-fn backbuffer_budget(c: &larp_game::hooks::Capacities, base: usize) {
+fn backbuffer_budget(c: &larp_game::hooks::Capacities, base: usize, enlarged: bool) {
     let sites = c.backbuffer_budget;
-    if let Some((w, h)) = budget_now(larp_hle::settings::output_size()) {
-        patch_backbuffer_budget(&sites, base, w, h);
-    }
-    larp_hle::settings::on_output(move |w, h| patch_backbuffer_budget(&sites, base, w, h));
+    let early = budget_now(larp_hle::settings::output_size())
+        .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h)));
+    // Only the first settings apply knows the actual output (including
+    // fallback from an unsupported 16:10 size). Patch each site once.
+    larp_hle::settings::on_output(move |w, h| {
+        let ready = match early {
+            Some((size, patched)) => patched && size == (w, h),
+            None => patch_backbuffer_budget(&sites, base, w, h),
+        };
+        if enlarged && ready {
+            larp_hle::dlss::render_pools_ready(w, h);
+        }
+    });
 }
 
 /// The output size to budget for before the title runs: the environment's,
@@ -413,12 +429,8 @@ fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
 }
 
 /// The back-buffer block's budget patched for a `w` x `h` output, once a run.
-fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h: u32) {
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let Some(size) = backbuffer_budget_for(w, h) else { return };
-    if DONE.swap(true, Ordering::AcqRel) {
-        return;
-    }
+fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h: u32) -> bool {
+    let Some(size) = backbuffer_budget_for(w, h) else { return false };
     let mut patched = 0;
     for &(rva, opcode, stock) in sites {
         let code = |n: u32| {
@@ -435,6 +447,145 @@ fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h
         }
     }
     tracing::info!("hook: back-buffer block of {size:#x} bytes for a {w}x{h} output (the UI plane at 4K), {patched} of 2 budgets patched");
+    patched == sites.len()
+}
+
+type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;
+type RangeLockFn = unsafe extern "system" fn(usize);
+
+static SLOT_ENSURE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static RANGE_ALLOCATOR: std::sync::OnceLock<RangeAllocatorHook> = std::sync::OnceLock::new();
+
+struct RangeAllocatorHook {
+    object: usize,
+    lock: RangeLockFn,
+    unlock: RangeLockFn,
+    capacity: usize,
+    watermark: usize,
+    head_a: usize,
+    head_b: usize,
+    logged: AtomicBool,
+}
+
+impl RangeAllocatorHook {
+    /// The four free/alloc helpers take this same owner-counted lock. Holding
+    /// it across the original call also covers the initial size reads and the
+    /// tail call that consumes the slot. As in the helpers, the title must
+    /// return normally for the matching unlock to run.
+    unsafe fn ensure(&self, original: SlotEnsureFn, this: usize, size: u32, slot: usize) -> usize {
+        // SAFETY: the caller supplies the original arguments and the mapped
+        // allocator's functions, lock object and aligned globals. Snapshot
+        // under the lock, but leave all logging until after the unlock.
+        let (out, geometry) = unsafe {
+            (self.lock)(self.object);
+            let geometry = if self.logged.load(Ordering::Relaxed) {
+                None
+            } else {
+                self.logged.store(true, Ordering::Relaxed);
+                Some((
+                    (self.capacity as *const u32).read_volatile(),
+                    (self.watermark as *const u16).read_volatile(),
+                    (self.head_a as *const u16).read_volatile(),
+                    (self.head_b as *const u16).read_volatile(),
+                ))
+            };
+            let out = original(this, size, slot);
+            (self.unlock)(self.object);
+            (out, geometry)
+        };
+        if let Some((capacity, watermark, head_a, head_b)) = geometry {
+            if u32::from(head_a) + 2 == capacity && u32::from(head_b) + 1 == capacity {
+                tracing::info!(capacity, watermark, head_a, head_b, "hook: range allocator geometry");
+            } else {
+                tracing::warn!(capacity, watermark, head_a, head_b, "hook: unexpected range allocator list heads");
+            }
+        }
+        out
+    }
+}
+
+unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize) -> usize {
+    let hook = RANGE_ALLOCATOR.get().expect("set before placing the slot detour");
+    // SAFETY: the loader publishes the displaced entry before enabling the
+    // detour. The caller is the title's slot ensure caller on this build.
+    unsafe {
+        let original = std::mem::transmute::<usize, SlotEnsureFn>(
+            SLOT_ENSURE_ORIGINAL.load(Ordering::Acquire),
+        );
+        hook.ensure(original, this, size, slot)
+    }
+}
+
+/// Serialize slot changes and reject the -1 link in the free-node test (#344).
+/// Ported from larpcity/larp#709 by deebsy, based on lobomfz/VIctory-xmem#466
+/// by vMohammad24 (GPL-3.0-or-later). VODKA ports by Kal0s-design and rinsrevenge.
+///
+/// # Safety
+/// `base` must map the image identified by `blake3_hex` for the lifetime
+/// of the title. Install before any thread can execute the patched code.
+pub unsafe fn range_allocator(blake3_hex: &str, base: usize) {
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator) else {
+        tracing::debug!("hook: range allocator unavailable for this build");
+        return;
+    };
+    let f = r.slot_ensure;
+    let p = r.is_free_node_head;
+    // Check both sites and the native lock functions before enabling either
+    // change. The loader also compares the displaced bytes at each write.
+    for (rva, expected) in [
+        (f.rva, f.entry),
+        (p.rva, p.old),
+        (r.lock.rva, r.lock.entry),
+        (r.unlock.rva, r.unlock.entry),
+    ] {
+        // SAFETY: mapped code for this exact hash, before the title runs.
+        let actual =
+            unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
+        if actual != expected {
+            tracing::warn!("hook: range allocator code mismatch at title+{rva:#x}, skipping both hooks");
+            return;
+        }
+    }
+    // SAFETY: verified entry points for the title's recursive lock operations.
+    let (lock, unlock) = unsafe {
+        (
+            std::mem::transmute::<usize, RangeLockFn>(base + r.lock.rva),
+            std::mem::transmute::<usize, RangeLockFn>(base + r.unlock.rva),
+        )
+    };
+    let hook = RangeAllocatorHook {
+        object: base + r.lock_object,
+        lock,
+        unlock,
+        capacity: base + r.capacity,
+        watermark: base + r.watermark,
+        head_a: base + r.head_a,
+        head_b: base + r.head_b,
+        logged: AtomicBool::new(false),
+    };
+    if RANGE_ALLOCATOR.set(hook).is_err() {
+        tracing::warn!("hook: range allocator already initialized");
+        return;
+    }
+    // SAFETY: whole instructions with no relative operands or branch targets.
+    // No title thread runs until after the detour and patch are installed.
+    if let Err(error) = unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            slot_ensure_locked as *const () as usize,
+            &SLOT_ENSURE_ORIGINAL,
+        )
+    } {
+        tracing::warn!(%error, "hook: range allocator slot detour failed, skipping both hooks");
+        return;
+    }
+    // SAFETY: same mapped image, same-length compare and conditional branch.
+    match unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!("hook: range allocator slot lock and free-node guard installed"),
+        Err(error) => tracing::warn!(%error, "hook: range allocator slot lock installed, free-node guard failed"),
+    }
 }
 
 /// The title's functions as they were, for the detours below, and where
@@ -991,7 +1142,11 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva),
+        Ok(()) => {
+            // Only a successfully installed loading barrier can replace the menu input hold.
+            larp_gpu::pipeline::render_phase_wait_installed();
+            tracing::info!("pipelines: menu input enabled during startup, waiting at render phases");
+        }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
 }
@@ -1664,12 +1819,10 @@ extern "system" fn reset_sizes() {
 /// Series S the function gives the output size, which no state of the
 /// title's own renders at (its own upscaler renders at 0.6667 of the output
 /// on both consoles, its Series S branch here too).
-/// The render size on the path DLSS or FSR answers is the part of the output size
-/// the settings ask for, on the title's grid (`larp_gpu::dlss`
-/// `render_size`); the title's own on its consoles is 0.6667, DLSS Quality.
-/// Native (1.0, DLAA) fits the write-combined heap as `capacities` grows it,
-/// on Series X only: the title asserts at it on a Series S, so `dlss` answers
-/// it there as Quality.
+/// Scaled sizes use whole 16-pixel tiles. Native DLAA uses the exact
+/// output size (see `larp_gpu::dlss::render_size`).
+/// Series S DLAA is gated on the confirmed render pools and output above.
+/// A break at +0x2219650 can also happen at lower scales (issue #485).
 extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
     type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
     // SAFETY: what the detour stored before this could be reached: the
@@ -1882,8 +2035,8 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`larp_game::hooks` `Hooks::stream_band` has its
-/// rule), less the levels the texture detail asks for
-/// (`larp_hle::cardmem::texture_drop`), at least 0.
+/// rule), less the levels the texture detail or the streaming pressure asks
+/// for (`larp_hle::cardmem::band_drop`), at least 0.
 ///
 /// The title asks for a texture's levels by band, one mip level a band, 3
 /// the finest, from its distance against thresholds four times apart (two
@@ -1908,7 +2061,9 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
     let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(larp_hle::cardmem::texture_drop())
+    // The player's texture detail, or the streaming pressure's thinning by
+    // distance where that asks for more (`larp_hle::cardmem::band_drop`).
+    band.saturating_sub(larp_hle::cardmem::band_drop(band))
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
@@ -2732,6 +2887,54 @@ pub fn population(blake3_hex: &str, base: usize) {
     }
     larp_hle::population::mark_hooked(crowd_ok, traffic_ok);
     larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
+}
+
+#[cfg(test)]
+mod range_allocator_tests {
+    use super::*;
+
+    #[test]
+    fn slot_lock_spans_the_original_call_and_preserves_its_arguments_and_result() {
+        #[derive(Debug, PartialEq)]
+        enum Event {
+            Lock(usize),
+            Ensure(usize, u32, usize),
+            Unlock(usize),
+        }
+        static EVENTS: std::sync::Mutex<Vec<Event>> = std::sync::Mutex::new(Vec::new());
+        extern "system" fn lock(object: usize) {
+            EVENTS.lock().unwrap().push(Event::Lock(object));
+        }
+        extern "system" fn original(this: usize, size: u32, slot: usize) -> usize {
+            EVENTS.lock().unwrap().push(Event::Ensure(this, size, slot));
+            usize::MAX - 1
+        }
+        extern "system" fn unlock(object: usize) {
+            EVENTS.lock().unwrap().push(Event::Unlock(object));
+        }
+
+        let capacity = 5603_u32;
+        let (watermark, head_a, head_b) = (2800_u16, 5601_u16, 5602_u16);
+        let hook = RangeAllocatorHook {
+            object: 0x42,
+            lock,
+            unlock,
+            capacity: std::ptr::addr_of!(capacity) as usize,
+            watermark: std::ptr::addr_of!(watermark) as usize,
+            head_a: std::ptr::addr_of!(head_a) as usize,
+            head_b: std::ptr::addr_of!(head_b) as usize,
+            logged: AtomicBool::new(false),
+        };
+        for size in [u32::MAX, 0] {
+            // SAFETY: the mock functions accept these arguments, and the four
+            // globals above remain live and aligned throughout both calls.
+            let result = unsafe { hook.ensure(original, 11, size, 22) };
+            assert_eq!(result, usize::MAX - 1);
+            assert!(hook.logged.load(Ordering::Relaxed));
+            let events = std::mem::take(&mut *EVENTS.lock().unwrap());
+            assert_eq!(events, [Event::Lock(0x42), Event::Ensure(11, size, 22), Event::Unlock(0x42)]);
+        }
+    }
 }
 
 #[cfg(test)]

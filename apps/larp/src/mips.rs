@@ -53,7 +53,8 @@
 //! name texture memory call this module ([`ramp_address`], [`ramp_layout`]).
 //! One reader takes no plain image: `tex_rows_u32_read_from_memory_q` reads
 //! the texture's memory itself, linearly, and is given the memory's start
-//! as it was placed, rebuilt by the layer ([`rows_from_memory`]). A view of
+//! as it was placed ([`rows_from_memory`]). If neither the saved bytes nor
+//! a reconstruction is available, the object keeps no rows. A view of
 //! any texture whose address is a handle is the layer's view of the handle,
 //! with a resource object or without one ([`placed_view`]).
 //!
@@ -1681,11 +1682,13 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
         } else {
             let mut desc = Block::<56>::new();
             t.d3d_desc(&mut desc, tex + 0x38, bind);
+            let (rows, words) = row_dimensions(get::<u16>(tex + 0x38));
             Some(layer::hand_out_loaded(&layer::Loaded {
                 texture: tex,
                 desc: std::array::from_fn(|i| desc.get32(4 * i)),
                 memory: memory as usize,
                 size: u64::from(size),
+                row_prefix_len: (rows * words * 4) as usize,
             }))
         };
         // placement {0, 0, memory, count * stride}, dword +32 and byte +36 0.
@@ -1807,7 +1810,7 @@ extern "system" fn release(texture: u64) -> u64 {
         if layer::is_loaded(memory) {
             layer::field_names(memory, false);
             RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner()).remove(&memory);
-            ROWS_MEMORY.write().unwrap_or_else(|e| e.into_inner()).remove(&memory);
+            ROWS_MISSING.lock().unwrap_or_else(|e| e.into_inner()).remove(&memory);
         }
     }
     0
@@ -2238,14 +2241,14 @@ extern "system" fn ramp_layout(block: u64) -> u64 {
     unsafe { plain_layout(block as usize) as u64 }
 }
 
-/// The start of a loaded texture's memory as the title placed it
-/// (`layer::memory_start`), by handle, for [`rows_from_memory`]: from the
-/// first object that reads the texture to the texture's release
-/// ([`release`]). Shared, so a release leaves a reader its bytes.
-static ROWS_MEMORY: LazyLock<std::sync::RwLock<HashMap<u64, std::sync::Arc<[u8]>>>> = LazyLock::new(Default::default);
-
 /// The value that ends a row before its length (0x14404D959).
 const ROW_END: u32 = 0xFFFF_BBFF;
+
+/// The number of rows and words per row encoded in the title's width.
+fn row_dimensions(width: u16) -> (u32, u32) {
+    let shift = 8 - (width & 7);
+    (u32::from(width) >> shift, 1 << shift)
+}
 
 /// In place of `tex_rows_u32_read_from_memory_q(object)` 0x14404D770: the
 /// rows of dwords an archetype extension object keeps ({+0x20 capacity,
@@ -2254,11 +2257,9 @@ const ROW_END: u32 = 0xFFFF_BBFF;
 /// memory and a view of its own. The title reads them at the address in
 /// the texture's memory field (+0x18), linearly, with no layout object:
 /// `width >> (8 - (width & 7))` rows of `0x100 >> (width & 7)` dwords, each
-/// up to the first [`ROW_END`]. A loaded texture's field holds a handle, and
-/// the bytes are the layer's rebuilding of the memory's start as it was
-/// placed (`layer::memory_start`, kept by handle); any other texture is
-/// read where its memory is, as the title does. (A tracked texture's field
-/// is 0 on the console too, and the title passes over it.)
+/// up to the first [`ROW_END`]. For a loaded handle, [`rows_memory`] supplies
+/// the saved bytes or rebuilds them. Other textures are read in place. A
+/// tracked texture's field is 0 on the console too, and is passed over.
 extern "system" fn rows_from_memory(object: u64) {
     let t = at();
     let c = &t.m.calls;
@@ -2296,22 +2297,33 @@ extern "system" fn rows_from_memory(object: u64) {
         // 0x14404D81C: the first texture with a view other than the default
         // texture's, memory, and a width that gives a row.
         let default = get::<u64>(t.g(t.m.globals.default_view));
-        let (tex, width) = loop {
+        let (tex, rows, row_len) = loop {
             let tex = get::<usize>(list);
             if tex == 0 {
                 return;
             }
             list += 8;
             if get::<u64>(tex + 0x28) != default && get::<u64>(tex + 0x18) != 0 {
-                let width = u32::from(get::<u16>(tex + 0x38));
-                if width >> (8 - (width & 7)) != 0 {
-                    break (tex, width);
+                let (rows, words) = row_dimensions(get::<u16>(tex + 0x38));
+                if rows != 0 {
+                    break (tex, rows, words);
                 }
             }
         };
-        // 0x14404D87B
-        let rows = width >> (8 - (width & 7));
-        let row_len = 0x100u32 >> (width & 7);
+        // 0x14404D87B: fetch the bytes before allocating or publishing rows.
+        // If unavailable, keep the count cleared at 0x14404D7BD, just as
+        // when no texture qualifies.
+        let memory = get::<u64>(tex + 0x18);
+        let placed = if layer::is_loaded(memory) {
+            let Some(bytes) = rows_memory(memory, (rows * row_len * 4) as usize) else {
+                return;
+            };
+            Some(bytes)
+        } else if layer::is_handle(memory) {
+            unreached(0x1_4404_D956, "the rows' texture is a mip texture, whose memory is a handle")
+        } else {
+            None
+        };
         if get::<u32>(o + 0x20) < rows {
             // 0x14404D89A: room for the rows.
             let room = t.call2(c.alloc_aligned, 8, u64::from(rows << 4));
@@ -2332,16 +2344,6 @@ extern "system" fn rows_from_memory(object: u64) {
         }
         std::ptr::write_bytes(rows_at as *mut u8, 0, 16 * rows as usize);
         put::<u32>(o + 0x24, rows);
-        // The bytes the rows are read from: a loaded texture's from the
-        // layer, by its handle.
-        let memory = get::<u64>(tex + 0x18);
-        let placed = if layer::is_loaded(memory) {
-            Some(rows_memory(memory, 4 * rows as usize * row_len as usize))
-        } else if layer::is_handle(memory) {
-            unreached(0x1_4404_D956, "the rows' texture is a mip texture, whose memory is a handle")
-        } else {
-            None
-        };
         let mut values = Vec::with_capacity(row_len as usize);
         for row in 0..rows {
             // 0x14404D934: the row's place, by the texture's fields again.
@@ -2387,22 +2389,22 @@ extern "system" fn rows_from_memory(object: u64) {
     }
 }
 
-/// The first `len` bytes of loaded handle `handle`'s memory as placed, kept
-/// ([`ROWS_MEMORY`]). A texture the layer cannot give them for (one with a
-/// resource object, whose content the title's lists may have changed) is
-/// said by the layer and the title is stopped here.
-fn rows_memory(handle: u64, len: usize) -> std::sync::Arc<[u8]> {
-    if let Some(bytes) = ROWS_MEMORY.read().unwrap_or_else(|e| e.into_inner()).get(&handle)
-        && bytes.len() >= len
-    {
-        return bytes.clone();
+/// Warn once per handle until [`release`], but retry on each object.
+static ROWS_MISSING: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn rows_memory(handle: u64, len: usize) -> Option<std::sync::Arc<[u8]>> {
+    match layer::memory_start(handle, len) {
+        Ok(bytes) => Some(bytes),
+        Err(why) => {
+            if ROWS_MISSING.lock().unwrap_or_else(|e| e.into_inner()).insert(handle) {
+                tracing::warn!(
+                    "mips: cannot read {len} bytes of loaded handle {handle:#x} at 0x14404d956 ({why}), \
+                     leaving the object with no rows (said once per handle)"
+                );
+            }
+            None
+        }
     }
-    let Some(bytes) = layer::memory_start(handle, len) else {
-        unreached(0x1_4404_D956, "the rows' loaded texture has no memory the layer can rebuild")
-    };
-    let bytes: std::sync::Arc<[u8]> = bytes.into();
-    ROWS_MEMORY.write().unwrap_or_else(|e| e.into_inner()).insert(handle, bytes.clone());
-    bytes
 }
 
 extern "system" fn fill0() -> u64 {
@@ -2698,4 +2700,60 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+
+    fn loaded(bytes: &[u8], row_prefix_len: usize) -> u64 {
+        // This synthetic description deliberately has no host layout.
+        let handle = layer::hand_out_loaded(&layer::Loaded {
+            texture: 0,
+            desc: [0; 14],
+            memory: bytes.as_ptr() as usize,
+            size: bytes.len() as u64,
+            row_prefix_len,
+        });
+        layer::field_names(handle, true);
+        handle
+    }
+
+    #[test]
+    fn loaded_rows_survive_placement_without_a_gpu_image() {
+        let (rows, words) = row_dimensions(13);
+        assert_eq!((rows, words), (1, 8));
+        let len = (rows * words * 4) as usize;
+        let mut placement: Vec<u8> = [0x12345678, ROW_END, 2, 3, 4, 5, 6, 7, 8]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let expected = placement[..len].to_vec();
+        let handle = loaded(&placement, len);
+        placement.fill(0);
+        let recovered = rows_memory(handle, len).unwrap();
+        layer::field_names(handle, false);
+        assert!(layer::memory_start(handle, len).is_err());
+        assert_eq!(&*recovered, expected.as_slice());
+    }
+
+    #[test]
+    fn a_short_placement_supplies_only_its_original_words() {
+        // ROW_END can terminate the last row before its nominal end.
+        let bytes: Vec<u8> = [42, ROW_END].into_iter().flat_map(u32::to_le_bytes).collect();
+        let handle = loaded(&bytes, 32);
+        let recovered = rows_memory(handle, 32).unwrap();
+        layer::field_names(handle, false);
+        assert_eq!(&*recovered, bytes.as_slice());
+    }
+
+    #[test]
+    fn a_missing_readback_does_not_disable_later_row_reads() {
+        let handle = loaded(&[1; 36], 32);
+        // More than the saved prefix needs a host image, which is missing.
+        assert!(rows_memory(handle, 36).is_none());
+        assert_eq!(&*rows_memory(handle, 32).unwrap(), &[1; 32]);
+        assert!(ROWS_MISSING.lock().unwrap().remove(&handle));
+        layer::field_names(handle, false);
+    }
 }

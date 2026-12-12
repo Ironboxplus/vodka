@@ -880,12 +880,16 @@ pub(crate) fn clean_ahead_or_journal(
     Some(ep)
 }
 
-/// What [`writes`] would say of `[start, end)` from the journal alone, if
-/// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
-/// pages written since tracking began and the asking that last found each
-/// written, with the number of the asking that stands (as [`writes`] gives
-/// it). `None` if the kernel would have to be asked.
-pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+/// Zero-allocation check of whether any page written in `[start, end)`
+/// matches `pred` when the submission's ahead asking covers the range
+/// ([`ask_ahead`], [`ask_once`]). Short-circuits on the first match without
+/// allocating; returns `None` if the kernel would have to be asked
+/// (LarpCity #5646: `asked_any`).
+pub(crate) fn asked_any(
+    start: usize,
+    end: usize,
+    mut pred: impl FnMut(usize, u64) -> bool,
+) -> Option<bool> {
     if !AHEAD_ACTIVE.load(Ordering::Acquire) || start >= end {
         return None;
     }
@@ -893,42 +897,72 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
     if first >= last {
         return None;
     }
-    let ahead = AHEAD.read().unwrap_or_else(|e| e.into_inner());
-    if ahead_contains(&ahead.ranges, first, last) {
-        let asked = ahead.asked;
-        drop(ahead);
-        return Some((asked, journal_read_range_marked(first, last, None)));
+    {
+        let ahead = AHEAD.read().unwrap_or_else(|e| e.into_inner());
+        if !ahead_contains(&ahead.ranges, first, last) {
+            return None;
+        }
     }
-    None
+    let s0 = first >> JOURNAL_PAGE_STRIPE_SHIFT;
+    let s1 = (last - 1) >> JOURNAL_PAGE_STRIPE_SHIFT;
+    if s0 == s1 {
+        let j = journal_shard_read(journal_shard(first));
+        return Some(j.range(first..last).any(|(&p, &w)| pred(p, w)));
+    }
+    for stripe in s0..=s1 {
+        let lo = first.max(stripe << JOURNAL_PAGE_STRIPE_SHIFT);
+        let hi = last.min((stripe + 1) << JOURNAL_PAGE_STRIPE_SHIFT);
+        let j = journal_shard_read(stripe & (JOURNAL_SHARDS - 1));
+        if j.range(lo..hi).any(|(&p, &w)| pred(p, w)) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
-/// written since tracking began: `(page number, asking)` in page order, and
-/// this asking's number, which is higher than any in the list but those the
-/// kernel just reported. `None` if the memory is neither write-watched nor
-/// view memory, which is guarded.
-pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
-    writes_marked(start, end, true, None)
+/// written since tracking began: fills `out` (cleared first) with
+/// `(page number, asking)` in page order and returns this asking's number,
+/// which is higher than any in the list but those the kernel just reported.
+/// `None` if the memory is neither write-watched nor view memory, which is
+/// guarded (LarpCity #5646: `writes_into`, zero steady-state allocations on
+/// the ahead-covered path when `out` is reused, e.g. thread-local scratch).
+pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    writes_marked_into(start, end, true, None, out)
 }
 
-/// [`writes`] that also records per-2 MiB chunk marks into `marks` under the
-/// same journal shard lock (`LARP_COLD_SKIP`, `crate::shadow::cold_skip`).
+/// [`writes_into`] that also records per-2 MiB chunk marks into `marks`
+/// under the same journal shard lock (`LARP_COLD_SKIP`,
+/// `crate::shadow::cold_skip`).
 pub(crate) fn writes_marked(
     start: usize,
     end: usize,
     guarded: bool,
     marks: Option<&mut Vec<(usize, u64)>>,
 ) -> Option<(u64, Vec<(usize, u64)>)> {
+    let mut out = Vec::new();
+    writes_marked_into(start, end, guarded, marks, &mut out).map(|now| (now, out))
+}
+
+fn writes_marked_into(
+    start: usize,
+    end: usize,
+    guarded: bool,
+    marks: Option<&mut Vec<(usize, u64)>>,
+    out: &mut Vec<(usize, u64)>,
+) -> Option<u64> {
     let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
+    out.clear();
     if start >= end {
-        return Some((ASKED.load(Ordering::Acquire), Vec::new()));
+        return Some(ASKED.load(Ordering::Acquire));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let (bfirst, blast) = (first * PAGE / BLOCK, (last * PAGE).div_ceil(BLOCK));
     // Lock-free fast path for known clean published guarded view spans.
     if guarded && light_refresh() && PUBLISHED.all(bfirst, blast) {
         let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
-        return Some((now, journal_read_range_marked(first, last, marks)));
+        journal_read_range_into(first, last, marks, out);
+        return Some(now);
     }
     // Fast read-only path: when asked ahead for the submission, parallel
     // refresh threads share the journal without serializing on write-watch locks.
@@ -937,13 +971,16 @@ pub(crate) fn writes_marked(
         if ahead_contains(&ahead.ranges, first, last) {
             let asked = ahead.asked;
             drop(ahead);
-            return Some((asked, journal_read_range_marked(first, last, marks)));
+            journal_read_range_into(first, last, marks, out);
+            return Some(asked);
         }
     }
     // A known view: the kernel asking would fail.
     if guarded && known_view(first * PAGE) {
         crate::vmcalls::spared();
-        return writes_guarded_marked(start, end, marks);
+        let (now, fresh) = writes_guarded_marked(start, end, marks)?;
+        out.extend(fresh);
+        return Some(now);
     }
     let ww = lock_write_watch(first * PAGE, last * PAGE);
     if AHEAD_ACTIVE.load(Ordering::Acquire) && first < last {
@@ -952,7 +989,8 @@ pub(crate) fn writes_marked(
             let asked = ahead.asked;
             drop(ahead);
             drop(ww);
-            return Some((asked, journal_read_range_marked(first, last, marks)));
+            journal_read_range_into(first, last, marks, out);
+            return Some(asked);
         }
     }
     let Some(pages) = query_write_watch_locked(first, last, 1) else {
@@ -960,18 +998,48 @@ pub(crate) fn writes_marked(
         if !guarded {
             return None;
         }
-        return writes_guarded_marked(start, end, marks);
+        let (now, fresh) = writes_guarded_marked(start, end, marks)?;
+        out.extend(fresh);
+        return Some(now);
     };
     #[cfg(feature = "diagnostics")]
     calls::covered(first, last, start, end);
     let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
     if pages.is_empty() {
         drop(ww);
-        return Some((now, journal_read_range_marked(first, last, marks)));
+        journal_read_range_into(first, last, marks, out);
+        return Some(now);
     }
-    let out = journal_record_and_read_marked(&pages, now, first, last, true, marks);
+    let fresh = journal_record_and_read_marked(&pages, now, first, last, true, marks);
+    out.extend(fresh);
     drop(ww);
-    Some((now, out))
+    Some(now)
+}
+
+/// [`journal_read_range_marked`] into the caller's `out` (appended, not
+/// cleared) so ahead-covered refreshes reuse scratch instead of allocating.
+fn journal_read_range_into(
+    first: usize,
+    last: usize,
+    mut marks: Option<&mut Vec<(usize, u64)>>,
+    out: &mut Vec<(usize, u64)>,
+) {
+    if first >= last {
+        return;
+    }
+    let s0 = first >> JOURNAL_PAGE_STRIPE_SHIFT;
+    let s1 = (last - 1) >> JOURNAL_PAGE_STRIPE_SHIFT;
+    if s0 == s1 {
+        let j = journal_shard_read(journal_shard(first));
+        j.extend_noted(first, last, marks, out);
+        return;
+    }
+    for stripe in s0..=s1 {
+        let lo = first.max(stripe << JOURNAL_PAGE_STRIPE_SHIFT);
+        let hi = last.min((stripe + 1) << JOURNAL_PAGE_STRIPE_SHIFT);
+        let j = journal_shard_read(stripe & (JOURNAL_SHARDS - 1));
+        j.extend_noted(lo, hi, marks.as_deref_mut(), out);
+    }
 }
 
 /// Zero-allocation fast check for clean guarded spans: returns
@@ -3734,5 +3802,154 @@ mod watch_tests {
         h_prot.join().expect("protect thread panicked");
         assert!(p_done.load(Ordering::Acquire));
         assert!(!writable(view.base) && accessible(view.base, false));
+    }
+
+    /// `asked_any` short-circuits without allocating and `writes_into`
+    /// reuses the caller's buffer, both honoring ahead bounds
+    /// (LarpCity #5646, adapted to the sharded journal + `AHEAD` ranges).
+    #[test]
+    fn asked_any_and_writes_into_reuse_buffer_and_honor_ahead_bounds() {
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let first = 0x50_0000usize;
+        let last = first + 4;
+        journal_clear_range(first, last);
+
+        let _ = journal_record_and_read(&[(first, 0x0001)], 39, first, last, true);
+        let _ = journal_record_and_read(&[(first + 1, 0x0001)], 42, first, last, true);
+        let _ = journal_record_and_read(&[(first + 3, 0x0001)], 41, first, last, true);
+
+        let prev = {
+            let mut a = AHEAD.write().unwrap_or_else(|e| e.into_inner());
+            let old = (
+                std::mem::replace(&mut a.ranges, vec![(first, first + 2)]),
+                a.asked,
+                a.kept,
+                AHEAD_ACTIVE.load(Ordering::Acquire),
+            );
+            a.asked = 50;
+            a.kept = false;
+            AHEAD_ACTIVE.store(true, Ordering::Release);
+            old
+        };
+
+        let (cov_start, cov_end) = (first * PAGE, (first + 2) * PAGE);
+        // Empty and ahead-uncovered ranges return None without reaching the kernel.
+        assert_eq!(asked_any(cov_start, cov_start, |_, _| true), None);
+        assert_eq!(asked_any((first + 2) * PAGE, (first + 4) * PAGE, |_, _| true), None);
+        // A covered range checks the predicate without allocating.
+        assert_eq!(asked_any(cov_start, cov_end, |_, w| w >= 42), Some(true));
+        assert_eq!(asked_any(cov_start, cov_end, |_, w| w > 42), Some(false));
+        assert_eq!(asked_any(cov_start, cov_start + PAGE, |_, w| w >= 42), Some(false));
+
+        // Covered writes fill `out` in order and preserve caller capacity across reuse.
+        let mut out = Vec::with_capacity(16);
+        let cap_before = out.capacity();
+        assert_eq!(writes_into(cov_start, cov_end, &mut out), Some(50));
+        assert_eq!(out, vec![(first, 39), (first + 1, 42)]);
+        out.clear();
+        assert_eq!(writes_into(cov_start, cov_end, &mut out), Some(50));
+        assert_eq!(out, vec![(first, 39), (first + 1, 42)]);
+        assert_eq!(out.capacity(), cap_before);
+
+        {
+            let mut a = AHEAD.write().unwrap_or_else(|e| e.into_inner());
+            a.ranges = prev.0;
+            a.asked = prev.1;
+            a.kept = prev.2;
+            AHEAD_ACTIVE.store(prev.3, Ordering::Release);
+        }
+        journal_clear_range(first, last);
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_asked_any_and_writes_into_zero_alloc() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let first = 0x54_0000usize;
+        let last = first + 4096;
+        journal_clear_range(first, last);
+        for p in (first..last).step_by(2) {
+            let asking = if p % 64 == 0 { 100 } else { 50 };
+            let _ = journal_record_and_read(&[(p, 0x0001)], asking, first, last, true);
+        }
+        let prev = {
+            let mut a = AHEAD.write().unwrap_or_else(|e| e.into_inner());
+            let old = (
+                std::mem::replace(&mut a.ranges, vec![(first, last)]),
+                a.asked,
+                a.kept,
+                AHEAD_ACTIVE.load(Ordering::Acquire),
+            );
+            a.asked = 100;
+            a.kept = false;
+            AHEAD_ACTIVE.store(true, Ordering::Release);
+            old
+        };
+
+        const QUERIES: usize = 200_000;
+        let ranges: Vec<(usize, usize)> = (0..64).map(|i| (first + i * 64, first + i * 64 + 64)).collect();
+
+        // 1. Allocating collect + scan vs short-circuiting `asked_any`.
+        let t0 = Instant::now();
+        let mut old_any = 0usize;
+        for i in 0..QUERIES {
+            let (a, b) = ranges[i & 63];
+            let v: Vec<(usize, u64)> = journal_read_range_marked(a, b, None);
+            old_any += usize::from(black_box(&v).iter().any(|&(_, w)| w >= 100));
+        }
+        let old_any_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let mut new_any = 0usize;
+        for i in 0..QUERIES {
+            let (a, b) = ranges[i & 63];
+            let hit = asked_any(black_box(a * PAGE), black_box(b * PAGE), |_, w| w >= 100);
+            new_any += usize::from(hit == Some(true));
+        }
+        let new_any_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_any, new_any);
+
+        // 2. Allocating fresh `Vec` per call vs `writes_into` reusing scratch.
+        let t2 = Instant::now();
+        let mut old_pages = 0usize;
+        for i in 0..QUERIES {
+            let (a, b) = ranges[i & 63];
+            let v: Vec<(usize, u64)> = journal_read_range_marked(a, b, None);
+            old_pages += black_box(&v).len();
+        }
+        let old_writes_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        let t3 = Instant::now();
+        let mut new_pages = 0usize;
+        let mut scratch = Vec::new();
+        for i in 0..QUERIES {
+            let (a, b) = ranges[i & 63];
+            scratch.clear();
+            let _ = writes_into(black_box(a * PAGE), black_box(b * PAGE), &mut scratch);
+            new_pages += black_box(&scratch).len();
+        }
+        let new_writes_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_pages, new_pages);
+
+        println!(
+            "watch asked_any vs allocating collect+scan (32 entries/range x {QUERIES}): old={old_any_ms:.2} ms -> new={new_any_ms:.2} ms ({:.2}x)",
+            old_any_ms / new_any_ms
+        );
+        println!(
+            "watch writes_into vs allocating fresh Vec (32 entries/range x {QUERIES}): old={old_writes_ms:.2} ms -> new={new_writes_ms:.2} ms ({:.2}x)",
+            old_writes_ms / new_writes_ms
+        );
+
+        {
+            let mut a = AHEAD.write().unwrap_or_else(|e| e.into_inner());
+            a.ranges = prev.0;
+            a.asked = prev.1;
+            a.kept = prev.2;
+            AHEAD_ACTIVE.store(prev.3, Ordering::Release);
+        }
+        journal_clear_range(first, last);
     }
 }

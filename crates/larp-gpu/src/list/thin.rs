@@ -31,8 +31,8 @@
 //! title's thread told us just before the call (a table it filled,
 //! `crate::tablefill::noted`; a root view's size, `crate::rootsize`) is
 //! taken at the call. A rewrite of a global block's table, once a frame,
-//! first waits until what was handed over before it is translated
-//! ([`drain`]): the rewrite puts a null entry there for a moment.
+//! excludes draws taking snapshots of that table until the rewrite ends
+//! ([`drain`]). The rewrite puts a null entry there for a moment.
 //!
 //! A method not written down here still works: its function reaches the
 //! list through `with_state` / `host_list`, which wait until the stream so
@@ -290,10 +290,10 @@ impl Front {
         let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
         let refs = std::mem::take(&mut self.refs);
-        recording.handed.fetch_add(1, Release);
         let schedule = {
             let mut inner = held(&recording.inner);
-            inner.chunks.push_back(words);
+            inner.chunks.push(words);
+            inner.advance(&recording.handed);
             if !refs.is_empty() {
                 inner.refs.extend(refs);
             }
@@ -351,13 +351,13 @@ impl Pool {
         Some(s)
     }
 
-    /// Keeps `s` if it fits; else it is freed.
-    fn keep(&mut self, mut s: Vec<u64>) {
+    /// Move a stream into the pool only if it fits.
+    fn keep(&mut self, s: &mut Vec<u64>) {
         let bytes = s.capacity() * 8;
         if self.streams.len() < 1024 && s.capacity() <= 16 * CHUNK && self.bytes + bytes <= POOL_BYTES {
             s.clear();
             self.bytes += bytes;
-            self.streams.push(s);
+            self.streams.push(std::mem::take(s));
         }
     }
 }
@@ -406,24 +406,28 @@ fn take_word_buf() -> Vec<u64> {
 }
 
 fn give_back(streams: Vec<Vec<u64>>) {
+    give_back_to(streams, &WORDS);
+}
+
+fn give_back_to(streams: Vec<Vec<u64>>, pool: &Mutex<Pool>) {
     if streams.is_empty() {
         return;
     }
-    let mut spill = Vec::new();
+    let mut streams = streams.into_iter();
     let kept_local = TLS_WORDS.try_with(|c| {
         let mut local = c.borrow_mut();
-        for mut s in streams {
-            if s.capacity() <= 16 * CHUNK && local.len() < TLS_WORDS_MAX {
+        while local.len() < TLS_WORDS_MAX {
+            let Some(mut s) = streams.next() else { break };
+            if s.capacity() <= 16 * CHUNK {
                 s.clear();
                 local.push(s);
-            } else {
-                spill.push(s);
             }
         }
     });
-    if kept_local.is_err() || !spill.is_empty() {
-        let mut words = held(&WORDS);
-        for s in spill {
+    if kept_local.is_ok() && streams.len() != 0 {
+        let mut words = held(pool);
+        // Leave rejected buffers in the iterator to be freed after unlocking.
+        for s in streams.as_mut_slice() {
             words.keep(s);
         }
     }
@@ -459,9 +463,10 @@ pub(crate) struct Recording {
 
 #[derive(Default)]
 struct Inner {
-    chunks: VecDeque<Vec<u64>>,
-    /// Streams translated (commands may name places in them until the end).
-    kept: Vec<Vec<u64>>,
+    /// Keep translated chunks in front of the pending ones. Commands can
+    /// name places in their buffers until CLOSE.
+    chunks: Vec<Vec<u64>>,
+    finished: usize,
     /// COM objects (`This`) pinned via `AddRef` for the duration of this
     /// recording; released after `CLOSE` finishes translating or on `Drop`.
     refs: Vec<usize>,
@@ -471,6 +476,50 @@ struct Inner {
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
+}
+
+impl Inner {
+    /// Only advance these counters under the recording lock. With writers
+    /// serialized, a release store publishes the new count to waiters.
+    fn advance(&mut self, count: &AtomicU64) {
+        count.store(count.load(Relaxed).wrapping_add(1), Release);
+    }
+
+    /// The one scheduled translator takes a chunk out while the front can
+    /// append more. Moving the Vec leaves the command words at the same address.
+    fn next_chunk(&mut self) -> Option<Vec<u64>> {
+        self.chunks.get_mut(self.finished).map(std::mem::take)
+    }
+
+    fn finish_chunk(&mut self, words: Vec<u64>) {
+        debug_assert!(self.chunks[self.finished].is_empty());
+        self.chunks[self.finished] = words;
+        self.finished += 1;
+    }
+
+    fn take_finished(&mut self) -> Vec<Vec<u64>> {
+        let mut chunks = std::mem::take(&mut self.chunks);
+        let finished = std::mem::take(&mut self.finished);
+        // CLOSE normally ends the stream. Leave any later chunks queued.
+        if finished < chunks.len() {
+            self.chunks = chunks.split_off(finished);
+        }
+        chunks
+    }
+
+    fn take_all(&mut self) -> Vec<Vec<u64>> {
+        let mut chunks = std::mem::take(&mut self.chunks);
+        let finished = std::mem::take(&mut self.finished);
+        if finished < chunks.len() {
+            // As before, return pending buffers before translated ones. A
+            // panicking translator has already dropped its in-flight buffer.
+            chunks.rotate_left(finished);
+            if chunks[0].is_empty() {
+                chunks.remove(0);
+            }
+        }
+        chunks
+    }
 }
 
 impl Recording {
@@ -557,13 +606,13 @@ impl Recording {
             let (chunk, wake_done) = {
                 let mut inner = held(&self.inner);
                 if let Some((done_chunk, closed)) = prev.take() {
-                    inner.kept.push(done_chunk);
-                    self.translated.fetch_add(1, Release);
+                    inner.finish_chunk(done_chunk);
+                    inner.advance(&self.translated);
                     let wake = self.waiters.load(Acquire) != 0;
                     if closed {
                         inner.closed = true;
-                        let kept = std::mem::take(&mut inner.kept);
-                        let next_chunk = inner.chunks.pop_front();
+                        let kept = inner.take_finished();
+                        let next_chunk = inner.next_chunk();
                         let refs = if next_chunk.is_none() {
                             inner.scheduled = false;
                             std::mem::take(&mut inner.refs)
@@ -587,7 +636,7 @@ impl Recording {
                         let (c, _) = prev.take().unwrap();
                         (c, false)
                     } else {
-                        let next_chunk = inner.chunks.pop_front();
+                        let next_chunk = inner.next_chunk();
                         if next_chunk.is_none() {
                             inner.scheduled = false;
                             drop(inner);
@@ -599,7 +648,7 @@ impl Recording {
                         (next_chunk.unwrap(), wake)
                     }
                 } else {
-                    let Some(chunk) = inner.chunks.pop_front() else {
+                    let Some(chunk) = inner.next_chunk() else {
                         inner.scheduled = false;
                         let wake = self.waiters.load(Acquire) != 0;
                         drop(inner);
@@ -630,7 +679,7 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        give_back(inner.take_all());
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.
@@ -686,10 +735,31 @@ fn threads() -> usize {
 
 fn start() {
     let n = threads();
+    let boost_prio = !matches!(
+        std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
+        Some("0" | "normal" | "off" | "NORMAL" | "OFF")
+    );
+    let fast_cores = matches!(
+        std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
+        Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
+    );
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
+            if fast_cores {
+                crate::host::frame_thread();
+            }
+            if boost_prio {
+                crate::host::disable_thread_power_throttling();
+                // SAFETY: plain call on our own translator thread.
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
+            }
             loop {
                 let recording = {
                     let mut ready = held(&READY);
@@ -703,11 +773,21 @@ fn start() {
                 recording.run_guarded();
             }
         };
-        if let Err(e) = std::thread::Builder::new().name(format!("larp-list-{i}")).spawn(worker) {
+        // A pipeline a draw waits for can be made on this thread
+        // (`make_here`): translation and the driver's compile on its stack.
+        let thread = std::thread::Builder::new()
+            .name(format!("larp-list-{i}"))
+            .stack_size(crate::pipeline::worker_stack_size());
+        if let Err(e) = thread.spawn(worker) {
             tracing::warn!(error = %e, "deferred lists: a thread less to translate them");
         }
     }
-    tracing::info!(threads = n, "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)");
+    tracing::info!(
+        threads = n,
+        priority = if boost_prio { "above_normal" } else { "normal" },
+        cores = if fast_cores { "fast" } else { "all" },
+        "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
+    );
 }
 
 /// The front of a title list whose calls are written down.
@@ -766,6 +846,7 @@ pub(crate) fn submitted_as(this: This) -> This {
 /// and lets the submitting thread steal & translate any queued recording in
 /// the batch before ever sleeping on a condvar.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    let thin_t0 = std::time::Instant::now();
     let mut out = Vec::with_capacity(lists.len());
     let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
     let mut pending: Vec<Arc<Recording>> = Vec::new();
@@ -860,6 +941,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             }
         }
     }
+    crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, thin_t0.elapsed().as_micros() as u64);
     final_out
 }
 
@@ -946,13 +1028,17 @@ pub(crate) fn table_writing(i: u32) {
         return;
     }
     HELD.with_borrow_mut(|held| {
-        held.extend(LOCKS[table][..lanes()].iter().map(|s| s.0.write().unwrap_or_else(|e| e.into_inner())));
+        let shards = &LOCKS[table][..lanes()];
+        // Grow before taking the first lane so allocation never stalls
+        // readers behind a partially acquired table.
+        held.reserve(shards.len());
+        held.extend(shards.iter().map(|s| s.0.write().unwrap_or_else(|e| e.into_inner())));
     });
     LOCKED.set(LOCKED.get() | 1 << table);
 }
 
-/// Around a draw's reading of persistent table `i` (`crate::draw`), with
-/// calls written down: not while it is rewritten.
+/// Protect a draw's snapshot of table `i` and its write count. Descriptor
+/// construction can proceed from those words after releasing this guard.
 pub(crate) fn reading(i: u32) -> Option<std::sync::RwLockReadGuard<'static, ()>> {
     if !on() {
         return None;
@@ -1668,33 +1754,86 @@ mod pool_tests {
         // 1,024 streams grown to the most a stream may be kept at: 48 MiB
         // without the ceiling.
         for _ in 0..1024 {
-            pool.keep(Vec::with_capacity(16 * CHUNK));
+            pool.keep(&mut Vec::with_capacity(16 * CHUNK));
         }
         assert!(pool.bytes <= POOL_BYTES, "{} bytes kept", pool.bytes);
         assert_eq!(pool.bytes, pool.streams.iter().map(|s| s.capacity() * 8).sum::<usize>());
         // Bigger than a stream is kept at: freed.
         let before = pool.streams.len();
         let mut pool2 = Pool::new();
-        pool2.keep(Vec::with_capacity(16 * CHUNK + 1));
+        pool2.keep(&mut Vec::with_capacity(16 * CHUNK + 1));
         assert!(pool2.streams.is_empty() && pool2.bytes == 0);
         // Taking gives the bytes back, and room for another.
-        let s = pool.take().expect("a stream kept");
+        let mut s = pool.take().expect("a stream kept");
         assert!(s.is_empty());
         assert_eq!(pool.streams.len(), before - 1);
         assert_eq!(pool.bytes, pool.streams.iter().map(|s| s.capacity() * 8).sum::<usize>());
-        pool.keep(s);
+        pool.keep(&mut s);
         assert_eq!(pool.streams.len(), before);
         assert!(pool.bytes <= POOL_BYTES);
+    }
+
+    #[test]
+    fn only_accepted_streams_transfer_their_storage() {
+        let mut pool = Pool::new();
+        let mut oversized = vec![7; 16 * CHUNK + 1];
+        pool.keep(&mut oversized);
+        assert_eq!(oversized.len(), 16 * CHUNK + 1);
+
+        let mut reused = vec![9; CHUNK];
+        let storage = reused.as_ptr();
+        pool.keep(&mut reused);
+        assert_eq!(reused.capacity(), 0);
+        let buffer = pool.take().unwrap();
+        assert_eq!(buffer.as_ptr(), storage);
+        assert!(buffer.is_empty());
+        assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn streams_fill_local_slots_before_the_shared_pool_and_skip_oversized_buffers() {
+        std::thread::spawn(|| {
+            let mut streams = vec![vec![1; 16 * CHUNK + 1], vec![2; CHUNK]];
+            let first = streams[1].as_ptr();
+            streams.extend((1..TLS_WORDS_MAX).map(|_| vec![3; CHUNK]));
+            let shared = Mutex::new(Pool::new());
+            let a = vec![4; CHUNK];
+            let b = vec![5; 2 * CHUNK];
+            let storage = [a.as_ptr(), b.as_ptr()];
+            let bytes = (a.capacity() + b.capacity()) * 8;
+            streams.extend([a, vec![6; 16 * CHUNK + 1], b]);
+
+            give_back_to(streams, &shared);
+            TLS_WORDS.with_borrow(|local| {
+                assert_eq!(local.len(), TLS_WORDS_MAX);
+                assert_eq!(local[0].as_ptr(), first);
+                assert!(local.iter().all(Vec::is_empty));
+            });
+            let mut pool = shared.into_inner().unwrap();
+            assert_eq!(pool.streams.len(), 2);
+            assert_eq!(pool.bytes, bytes);
+            for ptr in storage.into_iter().rev() {
+                let stream = pool.take().unwrap();
+                assert!(stream.is_empty());
+                assert_eq!(stream.as_ptr(), ptr);
+            }
+            assert_eq!(pool.bytes, 0);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
     fn streams_of_the_usual_size_are_kept_as_before() {
         let mut pool = Pool::new();
         for _ in 0..2000 {
-            pool.keep(Vec::with_capacity(chunk() + 256));
+            pool.keep(&mut Vec::with_capacity(chunk() + 256));
         }
         // The count, not the bytes, is what stops them (5 MiB < 8 MiB).
         assert_eq!(pool.streams.len(), 1024);
+        let mut extra = vec![42; CHUNK];
+        pool.keep(&mut extra);
+        assert_eq!(extra.len(), CHUNK);
         assert!(pool.bytes <= POOL_BYTES);
         while pool.take().is_some() {}
         assert_eq!(pool.bytes, 0);
@@ -1748,12 +1887,112 @@ mod table_tests {
 }
 
 #[cfg(test)]
+mod chunk_tests {
+    use super::*;
+
+    #[test]
+    fn appending_during_translation_preserves_order_and_word_addresses() {
+        let mut inner = Inner::default();
+        inner.chunks.push(vec![0]);
+        let first = inner.next_chunk().unwrap();
+        let words = first.as_ptr();
+        for i in 1..=128 {
+            inner.chunks.push(vec![i]);
+        }
+        inner.finish_chunk(first);
+        for i in 1..=128 {
+            let next = inner.next_chunk().unwrap();
+            assert_eq!(next, [i]);
+            inner.finish_chunk(next);
+        }
+        assert!(inner.next_chunk().is_none());
+        let slots = inner.chunks.as_ptr();
+        let kept = inner.take_finished();
+        assert_eq!(kept.as_ptr(), slots);
+        assert_eq!(kept.len(), 129);
+        assert_eq!(kept[0].as_ptr(), words);
+        assert_eq!(kept[128], [128]);
+        assert!(inner.chunks.is_empty());
+        assert_eq!(inner.finished, 0);
+    }
+
+    #[test]
+    fn close_recycles_only_the_completed_prefix() {
+        let mut inner = Inner::default();
+        inner.chunks.extend([vec![1], vec![2], vec![3]]);
+        let first = inner.next_chunk().unwrap();
+        inner.finish_chunk(first);
+        assert_eq!(inner.take_finished(), [vec![1]]);
+        let second = inner.next_chunk().unwrap();
+        assert_eq!(second, [2]);
+        inner.finish_chunk(second);
+        inner.chunks.push(vec![4]);
+        assert_eq!(inner.take_all(), [vec![3], vec![4], vec![2]]);
+    }
+
+    #[test]
+    fn drop_skips_the_slot_of_a_lost_chunk() {
+        let mut inner = Inner::default();
+        inner.chunks.extend([vec![1], vec![2], vec![3]]);
+        let first = inner.next_chunk().unwrap();
+        inner.finish_chunk(first);
+        drop(inner.next_chunk().unwrap());
+        assert_eq!(inner.take_all(), [vec![3], vec![1]]);
+    }
+
+    #[test]
+    fn hand_over_counts_nonempty_chunks_across_a_pause() {
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        let recording = front.recording.clone().unwrap();
+        // Stand in for a scheduled worker without starting a device.
+        held(&recording.inner).scheduled = true;
+        front.hand_over();
+        front.hand_over();
+        assert_eq!(recording.handed.load(Acquire), 1);
+        {
+            let mut inner = held(&recording.inner);
+            let first = inner.next_chunk().unwrap();
+            assert_eq!(first[0] & 0xffff, RESET);
+            inner.finish_chunk(first);
+            inner.advance(&recording.translated);
+            assert!(inner.next_chunk().is_none());
+        }
+        front.close();
+        assert_eq!(recording.handed.load(Acquire), 2);
+        assert_eq!(recording.translated.load(Acquire), 1);
+        let mut inner = held(&recording.inner);
+        let last = inner.next_chunk().unwrap();
+        assert_eq!(last, [CLOSE]);
+        inner.finish_chunk(last);
+        inner.advance(&recording.translated);
+        assert_eq!(recording.translated.load(Acquire), 2);
+        assert_eq!(inner.take_finished().len(), 2);
+    }
+}
+
+#[cfg(test)]
 mod table_lock_tests {
     use super::*;
 
     /// No lock of table `i` is held for writing.
     fn free(i: usize) -> bool {
         LOCKS[i][..lanes()].iter().all(|s| s.0.try_read().is_ok())
+    }
+
+    #[test]
+    fn a_rewrite_covers_the_inline_lane_and_every_worker_until_drop() {
+        const TABLE: usize = 23;
+        let rewrite = Rewriting::begin();
+        table_writing(TABLE as u32);
+        table_writing(TABLE as u32);
+        assert_eq!(HELD.with_borrow(Vec::len), lanes());
+        for shard in &LOCKS[TABLE][..lanes()] {
+            assert!(matches!(shard.0.try_read(), Err(std::sync::TryLockError::WouldBlock)));
+        }
+        drop(rewrite);
+        assert!(free(TABLE));
+        assert!(HELD.with_borrow(Vec::is_empty));
     }
 
     #[test]

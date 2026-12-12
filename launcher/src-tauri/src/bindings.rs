@@ -73,6 +73,8 @@ pub struct BindingsPayload {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Bindings {
+    /// The Keybinds tab has no master switch. Preserve the user's INI setting.
+    pub enabled: bool,
     pub sensitivity: f32,
     pub native_aim: bool,
     pub aim_sensitivity: f32,
@@ -135,6 +137,7 @@ impl Default for Bindings {
             );
         }
         Self {
+            enabled: true,
             sensitivity: 0.135,
             native_aim: true,
             aim_sensitivity: 0.0015,
@@ -233,54 +236,101 @@ pub fn normalize_key(token: &str) -> Result<String> {
     {
         return Ok(format!("Num{rest}"));
     }
+    // The game's punctuation names (it writes them when a key is rebound in
+    // game, F10): kept as virtual key codes, as the Controls tab records them.
+    if let Some(code) = punctuation_vk(&upper) {
+        return Ok(format!("0x{code:02X}"));
+    }
+    // Every name the game reads (crates/larp-hle gameinput/mnk.rs `key`).
     let named = match upper.as_str() {
-        "MOUSE1" | "LMB" => "Mouse1",
-        "MOUSE2" | "RMB" => "Mouse2",
+        "MOUSE1" | "LMB" | "LEFTMOUSE" => "Mouse1",
+        "MOUSE2" | "RMB" | "RIGHTMOUSE" => "Mouse2",
         "MOUSE3" | "MMB" => "Mouse3",
         "MOUSE4" | "MB4" | "XBUTTON1" => "Mouse4",
         "MOUSE5" | "MB5" | "XBUTTON2" => "Mouse5",
         "WHEELUP" => "WheelUp",
         "WHEELDOWN" => "WheelDown",
-        "BACKSPACE" | "BKSP" => "Backspace",
+        "BACKSPACE" | "BKSP" | "BACK" => "Backspace",
         "TAB" => "Tab",
         "ENTER" | "RETURN" => "Enter",
         "SHIFT" => "Shift",
-        "LSHIFT" => "LShift",
-        "RSHIFT" => "RShift",
+        "LSHIFT" | "LEFT_SHIFT" | "LEFTSHIFT" => "LShift",
+        "RSHIFT" | "RIGHT_SHIFT" | "RIGHTSHIFT" => "RShift",
         "CTRL" | "CONTROL" => "Ctrl",
-        "LCTRL" => "LCtrl",
-        "RCTRL" => "RCtrl",
-        "ALT" => "Alt",
-        "LALT" => "LAlt",
-        "RALT" => "RAlt",
+        "LCTRL" | "LCONTROL" | "LEFT_CTRL" | "LEFTCTRL" => "LCtrl",
+        "RCTRL" | "RCONTROL" | "RIGHT_CTRL" | "RIGHTCTRL" => "RCtrl",
+        "ALT" | "MENU" => "Alt",
+        "LALT" | "LMENU" | "LEFT_ALT" | "LEFTALT" => "LAlt",
+        "RALT" | "RMENU" | "RIGHT_ALT" | "RIGHTALT" => "RAlt",
         "CAPSLOCK" | "CAPS" => "CapsLock",
         "ESC" | "ESCAPE" => "Esc",
-        "SPACE" => "Space",
+        "SPACE" | "SPACEBAR" => "Space",
         "PAGEUP" | "PGUP" => "PageUp",
         "PAGEDOWN" | "PGDN" => "PageDown",
         "END" => "End",
         "HOME" => "Home",
         "INSERT" | "INS" => "Insert",
         "DELETE" | "DEL" => "Delete",
-        "LEFT" => "Left",
-        "UP" => "Up",
-        "RIGHT" => "Right",
-        "DOWN" => "Down",
+        "LEFT" | "ARROW_LEFT" => "Left",
+        "UP" | "ARROW_UP" => "Up",
+        "RIGHT" | "ARROW_RIGHT" => "Right",
+        "DOWN" | "ARROW_DOWN" => "Down",
         _ => bail!("Unsupported key binding: {trimmed}"),
     };
     Ok(named.to_owned())
 }
+
+/// The virtual key code of a punctuation key by the game's name for it.
+fn punctuation_vk(upper: &str) -> Option<u8> {
+    Some(match upper {
+        "SEMICOLON" => 0xBA,
+        "EQUALS" | "PLUS" => 0xBB,
+        "COMMA" => 0xBC,
+        "MINUS" => 0xBD,
+        "PERIOD" | "DOT" => 0xBE,
+        "SLASH" => 0xBF,
+        "GRAVE" | "TILDE" => 0xC0,
+        "LBRACKET" => 0xDB,
+        "BACKSLASH" => 0xDC,
+        "RBRACKET" => 0xDD,
+        "QUOTE" | "APOSTROPHE" => 0xDE,
+        _ => return None,
+    })
+}
+
+/// Older action names the game still reads.
+const ACTION_ALIASES: &[(&str, &str)] = &[
+    ("quick_throw", "QuickThrow"),
+    ("switch_shoulder", "SwitchShoulder"),
+    ("vehicle_aim", "VehicleAim"),
+    ("aircraft_yaw_left", "AircraftYawLeft"),
+    ("YawLeft", "AircraftYawLeft"),
+    ("aircraft_yaw_right", "AircraftYawRight"),
+    ("YawRight", "AircraftYawRight"),
+    ("right_stick_mouse", "RightStickMouse"),
+];
 
 fn canonical_action(name: &str) -> Option<&'static str> {
     ACTION_KEYS
         .iter()
         .copied()
         .find(|candidate| candidate.eq_ignore_ascii_case(name))
+        .or_else(|| {
+            ACTION_ALIASES
+                .iter()
+                .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+                .map(|&(_, action)| action)
+        })
 }
 
 pub fn parse(text: &str) -> Result<Bindings> {
+    parse_with_extras(text, |_| {})
+}
+
+fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings> {
     let defaults = Bindings::default();
     let mut b = Bindings {
+        enabled: defaults.enabled,
         sensitivity: 0.135,
         native_aim: true,
         aim_sensitivity: 0.0015,
@@ -298,9 +348,13 @@ pub fn parse(text: &str) -> Result<Bindings> {
             .collect(),
     };
     let mut seen_actions = std::collections::HashSet::<&'static str>::new();
-    for (idx, raw_line) in text.lines().enumerate() {
+    for (idx, raw_line) in text.trim_start_matches('\u{FEFF}').lines().enumerate() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            keep(raw_line);
             continue;
         }
         let line_no = idx + 1;
@@ -310,7 +364,8 @@ pub fn parse(text: &str) -> Result<Bindings> {
         let key = lhs.trim();
         let val = rhs.trim();
         if key.eq_ignore_ascii_case("Enabled") {
-            let _ = parse_flag(val);
+            b.enabled = parse_flag(val)
+                .with_context(|| format!("bindings.ini line {line_no}: invalid Enabled"))?;
             continue;
         }
         if key.eq_ignore_ascii_case("Sensitivity") {
@@ -322,7 +377,7 @@ pub fn parse(text: &str) -> Result<Bindings> {
             b.sensitivity = parsed;
             continue;
         }
-        if key.eq_ignore_ascii_case("AimSensitivity") {
+        if key.eq_ignore_ascii_case("AimSensitivity") || key.eq_ignore_ascii_case("MouseSensitivity") {
             let parsed: f32 = val
                 .parse()
                 .ok()
@@ -352,23 +407,23 @@ pub fn parse(text: &str) -> Result<Bindings> {
                 .to_owned();
             continue;
         }
-        if key.eq_ignore_ascii_case("KeyboardDriving") {
+        if key.eq_ignore_ascii_case("KeyboardDriving") || key.eq_ignore_ascii_case("keyboard_driving") {
             b.keyboard_driving = parse_flag(val)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid KeyboardDriving"))?;
             continue;
         }
-        if key.eq_ignore_ascii_case("VehicleAutoCenter") {
+        if key.eq_ignore_ascii_case("VehicleAutoCenter") || key.eq_ignore_ascii_case("vehicle_auto_center") {
             b.vehicle_auto_center = normalize_auto_center(val)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid VehicleAutoCenter"))?
                 .to_owned();
             continue;
         }
-        if key.eq_ignore_ascii_case("NativeActions") {
+        if key.eq_ignore_ascii_case("NativeActions") || key.eq_ignore_ascii_case("native_actions") {
             b.native_actions = parse_flag(val)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid NativeActions"))?;
             continue;
         }
-        if key.eq_ignore_ascii_case("WheelWeaponSwitch") {
+        if key.eq_ignore_ascii_case("WheelWeaponSwitch") || key.eq_ignore_ascii_case("wheel_weapon_switch") {
             b.wheel_weapon_switch = parse_flag(val)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid WheelWeaponSwitch"))?;
             continue;
@@ -379,11 +434,18 @@ pub fn parse(text: &str) -> Result<Bindings> {
                 .to_owned();
             continue;
         }
+        // The game skips unknown settings. Keep them for newer versions and mods.
         let Some(action) = canonical_action(key) else {
-            bail!("bindings.ini line {line_no}: unknown binding '{key}'");
+            keep(raw_line);
+            continue;
         };
         seen_actions.insert(action);
         let entry = b.keys.entry(action.to_owned()).or_default();
+        // The game uses the last assignment for single-key actions. Combining
+        // an alias with its replacement would produce an unreadable key list.
+        if BACKFILL_ACTIONS.contains(&action) && action != "Focus" {
+            entry.clear();
+        }
         if is_unbound(val) {
             entry.clear();
             continue;
@@ -464,6 +526,8 @@ pub fn format_ini(b: &Bindings) -> String {
     out.push_str("# A-Z, 0-9, named keys (CapsLock, Shift, Ctrl, Alt, Mouse1..5, WheelUp/WheelDown, F1..F12,\n");
     out.push_str("# Num0..Num9, Arrows), or Windows virtual key codes such as 0xA2.\n");
     out.push_str("# Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F7 = first-person, F8 = auto-center, [/] = AimSensitivity\n");
+    out.push_str("# Enabled = 0 disables VODKA's mouse and keyboard input.\n");
+    out.push_str(&format!("Enabled = {}\n", u8::from(b.enabled)));
     out.push_str(&format!("Sensitivity = {}\n", b.sensitivity));
     out.push_str(&format!("NativeAim = {}\n", u8::from(b.native_aim)));
     out.push_str(&format!("AimSensitivity = {}\n", b.aim_sensitivity));
@@ -549,14 +613,55 @@ pub fn load(path: &Path) -> Result<BindingsPayload> {
 }
 
 pub fn save(path: &Path, bindings: Bindings) -> Result<BindingsPayload> {
-    let clean = validate_and_normalize(bindings)?;
-    let ini = format_ini(&clean);
+    let mut clean = validate_and_normalize(bindings)?;
+    // Preserve sections and unknown assignments from disk without exposing
+    // arbitrary INI lines as writable fields in the frontend payload.
+    let mut extras = String::new();
+    let original = settings::read_optional(path)?;
+    if !original.is_empty() {
+        let on_disk = parse_with_extras(&original, |line| {
+            extras.push_str(line);
+            extras.push('\n');
+        })?;
+        // The user may have edited the switch while the Keybinds tab was open.
+        clean.enabled = on_disk.enabled;
+    }
+    write_bindings(path, clean, &extras)
+}
+
+fn write_bindings(path: &Path, clean: Bindings, extras: &str) -> Result<BindingsPayload> {
+    let mut ini = format_ini(&clean);
+    ini.push_str(extras);
     settings::atomic_write(path, ini.as_bytes())?;
     Ok(BindingsPayload {
         path: path.to_owned(),
         exists: true,
         bindings: clean,
     })
+}
+
+/// Lenient read of the `Enabled` switch (last valid line wins, like `parse`),
+/// so a reset keeps it even when the rest of the file no longer parses.
+fn scan_enabled(text: &str) -> Option<bool> {
+    text.trim_start_matches('\u{FEFF}').lines().rev().find_map(|raw| {
+        let (key, val) = raw.split('#').next().unwrap_or("").split_once('=')?;
+        if key.trim().eq_ignore_ascii_case("Enabled") {
+            parse_flag(val)
+        } else {
+            None
+        }
+    })
+}
+
+/// Restores the default keybinds but keeps the on-disk `Enabled` switch: the
+/// Keybinds tab neither shows nor owns it, so a reset must not silently turn
+/// VODKA's mouse and keyboard back on for TrueKeys / input-mod users.
+pub fn reset(path: &Path) -> Result<BindingsPayload> {
+    let mut defaults = Bindings::default();
+    if let Some(enabled) = scan_enabled(&settings::read_optional(path)?) {
+        defaults.enabled = enabled;
+    }
+    write_bindings(path, defaults, "")
 }
 
 #[cfg(test)]
@@ -574,8 +679,54 @@ mod tests {
         assert!(text.contains("WheelWeaponSwitch = 1"));
         assert!(text.contains("Sprint = none"));
         assert!(text.contains("A = Shift, Enter"));
+        assert!(text.contains("Enabled = 1"));
         let parsed = parse(&text).expect("default ini should parse cleanly");
         assert_eq!(parsed, def);
+    }
+
+    #[test]
+    fn enabled_off_survives_load_save_and_reset() {
+        // TrueKeys / input-mod users turn VODKA's mouse and keyboard off by
+        // hand; saving from the Keybinds tab must not turn it back on.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        fs::write(&path, "\u{FEFF}Enabled = 0\nSensitivity = 0.2\nA = Enter\n").unwrap();
+
+        let loaded = load(&path).unwrap();
+        assert!(!loaded.bindings.enabled);
+
+        // Simulate a Keybinds tab edit (the frontend sends the loaded object back).
+        let payload = serde_json::to_value(&loaded.bindings).unwrap();
+        assert_eq!(payload["enabled"], serde_json::Value::Bool(false));
+        let mut edited: Bindings = serde_json::from_value(payload).unwrap();
+        edited.keys.insert("B".to_owned(), vec!["R".to_owned()]);
+        let saved = save(&path, edited).unwrap();
+        assert!(!saved.bindings.enabled);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\nEnabled = 0\n"), "{text}");
+        let reloaded = load(&path).unwrap().bindings;
+        assert!(!reloaded.enabled);
+        assert_eq!(reloaded.keys["A"], vec!["Enter"]);
+        assert_eq!(reloaded.keys["B"], vec!["R"]);
+
+        // Reset restores default keys but keeps the switch, even when the rest
+        // of the file is broken.
+        fs::write(&path, "\u{FEFF}Enabled = off\nA = NotAKey\n").unwrap();
+        assert!(load(&path).is_err());
+        let reset_payload = reset(&path).unwrap();
+        assert!(!reset_payload.bindings.enabled);
+        assert_eq!(reset_payload.bindings.keys, Bindings::default().keys);
+        assert!(!load(&path).unwrap().bindings.enabled);
+
+        // No file / no Enabled line keeps the default (on).
+        let fresh = dir.path().join("fresh.ini");
+        assert!(reset(&fresh).unwrap().bindings.enabled);
+        assert!(parse("A = Enter\n").unwrap().enabled);
+        assert!(parse("Enabled = maybe\n").is_err());
+        // The lenient scan follows parse's last-line-wins and skips comments.
+        assert_eq!(scan_enabled("Enabled = 0\n# Enabled = 1\n"), Some(false));
+        assert_eq!(scan_enabled("Enabled = 0\nenabled = on # x\n"), Some(true));
+        assert_eq!(scan_enabled("Enabled = maybe\n"), None);
     }
 
     #[test]
@@ -603,5 +754,74 @@ mod tests {
         assert!(normalize_key("0x00").is_err());
         assert!(normalize_key("0xFF").is_err());
         assert!(normalize_key("NotAKey").is_err());
+    }
+
+    #[test]
+    fn editing_bindings_preserves_unknown_assignments_with_their_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        fs::write(&path, "[Controls]\nA = Comma\n").unwrap();
+        let mut edited = load(&path).unwrap().bindings;
+        edited.keys.insert("A".to_owned(), vec!["Enter".to_owned()]);
+        let updated = "[Controls]\nEnabled = 0\nA = Comma\n[Plugin]\nCustom = 42 # keep\n";
+        fs::write(&path, updated).unwrap();
+        for _ in 0..2 {
+            edited = save(&path, edited).unwrap().bindings;
+            assert!(!edited.enabled);
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with("[Controls]\n[Plugin]\nCustom = 42 # keep\n"));
+        assert_eq!(text.matches("Custom =").count(), 1);
+        assert_eq!(load(&path).unwrap().bindings.keys["A"], vec!["Enter"]);
+    }
+
+    #[test]
+    fn legacy_aliases_preserve_overrides_and_unbound_actions() {
+        let legacy = "keyboard_driving = off\nvehicle_auto_center = never\n\
+                      native_actions = no\nwheel_weapon_switch = 0\n\
+                      YawLeft = Q\nAircraftYawLeft = Z\nright_stick_mouse = none\n\
+                      Focus = CapsLock\nFocus = Mouse4\n";
+        let parsed = parse(legacy).unwrap();
+        assert!(!parsed.keyboard_driving);
+        assert_eq!(parsed.vehicle_auto_center, "off");
+        assert!(!parsed.native_actions);
+        assert!(!parsed.wheel_weapon_switch);
+        assert_eq!(parsed.keys["AircraftYawLeft"], vec!["Z"]);
+        assert!(parsed.keys["RightStickMouse"].is_empty());
+        assert_eq!(parsed.keys["Focus"], vec!["CapsLock", "Mouse4"]);
+        assert_eq!(parse(&format_ini(&parsed)).unwrap(), parsed);
+    }
+
+    #[test]
+    fn reads_what_the_game_writes() {
+        // Named keys and punctuation emitted by the in-game F10 menu.
+        for name in [
+            "Mouse1", "Mouse5", "WheelUp", "Backspace", "LShift", "RCtrl", "LAlt", "CapsLock", "Esc",
+            "PageUp", "Insert", "Num0", "F12", "Semicolon", "Equals", "Comma", "Minus", "Period",
+            "Slash", "Grave", "LBracket", "Backslash", "RBracket", "Quote", "0x7C",
+        ] {
+            assert!(normalize_key(name).is_ok(), "{name}");
+        }
+        assert_eq!(normalize_key("Comma").unwrap(), "0xBC");
+        assert_eq!(normalize_key("tilde").unwrap(), "0xC0");
+        assert_eq!(normalize_key("LBracket").unwrap(), "0xDB");
+        assert_eq!(normalize_key("Quote").unwrap(), "0xDE");
+        assert_eq!(normalize_key("LeftMouse").unwrap(), "Mouse1");
+        assert_eq!(normalize_key("Spacebar").unwrap(), "Space");
+        assert_eq!(normalize_key("LControl").unwrap(), "LCtrl");
+        assert_eq!(normalize_key("arrow_up").unwrap(), "Up");
+
+        // An older file: a section header, an unknown key and old names, as the game reads it.
+        let legacy = "[Controls]\nMouseSensitivity = 0.002\nUnknownLegacyKey = 123\n\
+                      YawLeft = Z\nquick_throw = Grave\nA = Shift, Comma\nLookUp = I\n";
+        let parsed = parse(legacy).expect("legacy ini should parse");
+        assert_eq!(parsed.aim_sensitivity, 0.002);
+        assert_eq!(parsed.keys["AircraftYawLeft"], vec!["Z"]);
+        assert_eq!(parsed.keys["QuickThrow"], vec!["0xC0"]);
+        assert_eq!(parsed.keys["A"], vec!["Shift", "0xBC"]);
+        assert_eq!(parsed.keys["LookUp"], vec!["I"]);
+        assert_eq!(parse(&format_ini(&parsed)).unwrap(), parsed);
+        assert!(parse("A = NotAKey\n").is_err());
+        assert!(parse("just text\n").is_err());
     }
 }

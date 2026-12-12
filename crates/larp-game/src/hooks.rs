@@ -344,6 +344,30 @@ pub struct Capacities {
     pub backbuffer_budget: [(usize, u8, u32); 2],
 }
 
+/// The title's 16-bit range allocator. Two workers can both pass a slot's
+/// size check and overwrite a live node. A stale -1 link can then reach
+/// the merge at `+0x2626911`, which scales the index by 20 bytes (#344).
+#[derive(Debug, Clone, Copy)]
+pub struct RangeAllocator {
+    /// `slot_ensure(this, size: u32, slot) -> usize`. The size reads and
+    /// tail call at `+0xBC0750` must share the helpers' critical section.
+    pub slot_ensure: Function,
+    /// The allocator has its own recursive lock object. Its entry points
+    /// are shared with the stream pager.
+    pub lock_object: usize,
+    pub lock: Function,
+    pub unlock: Function,
+    /// After `cmp word [head_a], cx`, `jbe` rejects every unsigned index
+    /// at or above the first reserved head, including 0xFFFF.
+    pub is_free_node_head: Load,
+    /// Capacity (u32), watermark and heads (u16). The initializer at
+    /// `+0x5BA9270` reserves the last two nodes as the list heads.
+    pub capacity: usize,
+    pub watermark: usize,
+    pub head_a: usize,
+    pub head_b: usize,
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -1156,6 +1180,7 @@ pub struct Hooks {
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
+    pub range_allocator: Option<RangeAllocator>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1609,6 +1634,28 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x247_40EC, [0x4C, 0x8D, 0x1D]),
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
+    }),
+    range_allocator: Some(RangeAllocator {
+        // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
+        slot_ensure: Function {
+            rva: 0xBC_0380,
+            entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x41, 0x8B, 0x68, 0x04, 0x4C, 0x89, 0xC7],
+            rip_relative: &[],
+        },
+        lock_object: 0x76B_8E70,
+        // Same signatures as the lock calls in larp_hle::native_actions.
+        lock: Function { rva: 0x4B40, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57], rip_relative: &[] },
+        unlock: Function { rva: 0x4D9_DAB0, entry: &[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10], rip_relative: &[] },
+        // cmp word [908F030h], cx; je short (the free node's head check).
+        is_free_node_head: Load {
+            rva: 0xAD_52DB,
+            old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
+            new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
+        },
+        capacity: 0x908_F01C,
+        watermark: 0x908_F02E,
+        head_a: 0x908_F030,
+        head_b: 0x908_F032,
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
@@ -2314,5 +2361,47 @@ mod tests {
             .expect("1.0.2.1 turn_limit entry");
         assert_eq!(l.rva, 0x87_52D4);
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
+
+    fn retail() -> &'static Hooks {
+        hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").unwrap()
+    }
+
+    #[test]
+    fn range_allocator_rejects_indices_from_the_lower_head_through_ffff() {
+        let r = retail().range_allocator.unwrap();
+        let p = r.is_free_node_head;
+        assert_eq!(p.rva + 7, 0xAD_52E2);
+        assert_eq!(p.old[..3], [0x66, 0x39, 0x0D], "cmp word [rip+disp32], cx");
+        let disp = i32::from_le_bytes(p.old[3..7].try_into().unwrap()) as isize;
+        assert_eq!((p.rva + 7).wrapping_add_signed(disp), r.head_a);
+        assert_eq!(p.new[..7], p.old[..7]);
+        assert_eq!(p.old[7..], [0x74, 0x0A], "je short");
+        assert_eq!(p.new[7..], [0x76, 0x0A], "jbe short to the same rejection path");
+    }
+
+    #[test]
+    fn range_allocator_uses_the_slot_entry_and_its_own_recursive_lock() {
+        let r = retail().range_allocator.unwrap();
+        let f = r.slot_ensure;
+        assert_eq!(f.rva, 0xBC_0380);
+        assert_eq!(
+            f.entry,
+            [0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x41, 0x8B, 0x68, 0x04, 0x4C, 0x89, 0xC7]
+        );
+        assert!(f.rip_relative.is_empty());
+        let pager = retail().stream_pager.unwrap();
+        assert_eq!(r.lock_object, 0x76B_8E70);
+        assert_ne!(r.lock_object, pager.lock);
+        assert_eq!((r.lock.rva, r.unlock.rva), (pager.lock_fn, pager.unlock_fn));
+    }
+
+    #[test]
+    fn range_allocator_globals_match_the_retail_initializer() {
+        let r = retail().range_allocator.unwrap();
+        assert_eq!(r.capacity, 0x908_F01C);
+        assert_eq!(r.watermark, r.capacity + 0x12);
+        assert_eq!(r.head_a, r.capacity + 0x14);
+        assert_eq!(r.head_b, r.capacity + 0x16);
     }
 }

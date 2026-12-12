@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   check:
-    if: ${{ !github.event.issue.pull_request }}
+    if: ${{ !github.event.issue.pull_request && github.event.issue.state == 'open' && github.event.sender.type != 'Bot' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/github-script@v7
@@ -31,8 +31,8 @@ jobs:
             });
             const author = issue.user.login;
             const texts = [issue.body || '', ...comments.filter(c => c.user.login === author).map(c => c.body || '')];
-            // A file attached on GitHub, or a link to a log / zip / gist / paste.
-            const attached = /github\.com\/user-attachments\/files\/|\.(log|zip|7z|txt)\b|gist\.github|pastebin\.com|paste\.ee/i;
+            // A filename or an unfinished Markdown upload is not a link.
+            const attached = /https?:\/\/(?:github\.com\/user-attachments\/files\/\d+\/|(?:gist\.github\.com|pastebin\.com|paste\.ee)\/[^\s)]+|[^\s)]+\.(?:log|zip|7z|txt)(?=[?#)\s>]|$))/i;
             const hasLogs = texts.some(t => attached.test(t));
 
             if (hasLogs) {
@@ -42,11 +42,14 @@ jobs:
               return;
             }
             if (labels.includes('needs-logs')) return;
+            if (context.eventName === 'issue_comment' && context.payload.comment.user.login !== author) return;
             await github.rest.issues.addLabels({ owner, repo, issue_number: issue.number, labels: ['needs-logs'] });
+            if (comments.some(c => c.user.login === 'github-actions[bot]' && c.body?.includes('<!-- vodka-needs-logs -->'))) return;
             await github.rest.issues.createComment({
               owner, repo, issue_number: issue.number,
               body: [
-                `Thanks for the report @${author}! We can't look into it without logs. Please **edit your post or reply** and drag these files in (zip them if GitHub refuses one):`,
+                '<!-- vodka-needs-logs -->',
+                `Thanks for the report @${author}! Please attach the logs below in your post or a reply. Wait for the upload to finish before submitting. A ZIP works too.`,
                 '',
                 '- `launcher.log`: launcher → **Console → Open Logs Folder**',
                 '- `crashes.log` (if it crashed): `<your data folder>\\7952987A\\crashes.log` (the data folder is in Settings → Game & Paths)',

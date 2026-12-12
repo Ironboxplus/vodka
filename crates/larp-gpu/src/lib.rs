@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod submitahead;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -42,6 +43,7 @@ pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
+mod detile_gpu;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
@@ -53,6 +55,7 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub mod framewarp;
 pub mod rr;
 pub(crate) mod mip_bias;
 pub mod ffx;
@@ -93,6 +96,7 @@ pub mod list;
 mod loopreport;
 pub mod object;
 pub mod overlay;
+mod perf_flags;
 pub mod pipeline;
 mod primitive;
 pub mod query;
@@ -101,6 +105,7 @@ mod queues;
 pub mod reflex;
 pub mod streamline;
 pub mod regions;
+mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
@@ -138,7 +143,8 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    alt_enter, ask_display_mode, display_mode_status, on_every_report, on_failure, on_frame_thread,
+    alt_enter, ask_display_mode, display_mode_status, on_background_thread, on_every_report,
+    on_failure, on_frame_thread, set_frame_threads,
     on_report, on_window_input, window_input,
 };
 pub use hostmem::title_wc_heap;

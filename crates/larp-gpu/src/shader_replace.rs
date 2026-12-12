@@ -342,7 +342,7 @@ const RETIRED: &[&str] = &[
     // Issue #109 / #123 / #31 / #63 / #80: orphaned foliage pixel replacements (paired with the
     // retired mesh shaders above) plus hand-written graphics-stage replacements whose constant-row
     // user-data cbuffer reads bypass the #2811 NVIDIA USER_ZERO fix (black objects, red foliage
-    // flicker, and tree model swapping on NVIDIA). Compute replacements remain active.
+    // flicker, and tree model swapping on NVIDIA).
     "64ea0f3428db6a24.pixel",
     "6539386abadf88c7.pixel",
     "43e24028d4a1faef.pixel",
@@ -356,6 +356,8 @@ const RETIRED: &[&str] = &[
     "72c739b61097456d.vertex",
     "f841ad74ec6e7367.mesh",
     "5bd95fdec765c0d6.mesh",
+    // #663, #675: the 0.6.0 local light march leaves bright blocks in nightclub fog.
+    "6697dff15287e544.compute",
 ];
 
 /// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
@@ -993,6 +995,8 @@ mod tests {
     fn retired_replacements_match_whole_names_only() {
         assert!(retired("adc5c689b0552cc2.mesh.dxil"));
         assert!(retired("b7a81f5b96f4ca93.mesh.views"));
+        assert!(retired("6697dff15287e544.compute.dxil"));
+        assert!(!retired("6697dff15287e544.pixel.dxil"));
         assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
         assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
         assert!(!retired("0000caed66eea3b1.compute.dxil"));

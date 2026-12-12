@@ -5,9 +5,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
 
 fn enabled(var: &str) -> bool {
-    // Opt-in (=1/on): A/B benchmark on Ryzen 5 7600 + RTX 3070 measured +4.1 FPS
-    // median (+6.5 FPS on 500-2000 draws) with renderopt off alongside VODKA's
-    // #1712 lock-free sampler fast path and pre-decoded descriptor records.
+    // The other render options remain opt-in. They are independent of slot locking.
     std::env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
 }
 
@@ -16,13 +14,15 @@ pub(crate) fn release_held() -> bool {
     *ENABLED.get_or_init(|| enabled("LARP_OPT_RELEASE_HELD"))
 }
 
-const STRIPES: usize = 64;
+// Streaming bursts can touch several thousand descriptors in one drain.
+// Allocate the padded locks directly on the heap (256 KiB at most).
+const STRIPES: usize = 4096;
 
 #[repr(align(64))]
 struct Stripe(Mutex<()>);
 
 pub(crate) struct Striped {
-    locks: [Stripe; STRIPES],
+    locks: Box<[Stripe]>,
     keys: Box<[AtomicU64]>,
 }
 
@@ -43,10 +43,20 @@ pub(crate) enum MadeSlot<'a> {
 
 impl Made {
     pub(crate) fn new(count: usize) -> Self {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        if *ENABLED.get_or_init(|| enabled("LARP_VIEW_STRIPES")) {
+        // Zooming rewrites thousands of texture views while the submission
+        // thread drains earlier writes. Serialize by slot, so an unrelated
+        // view cannot block the whole heap. Keep the old path for A/B tests.
+        static STRIPED: OnceLock<bool> = OnceLock::new();
+        let striped = *STRIPED.get_or_init(|| {
+            !std::env::var("LARP_VIEW_STRIPES").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+        });
+        Self::with_stripes(count, striped)
+    }
+
+    fn with_stripes(count: usize, striped: bool) -> Self {
+        if striped {
             Self::Striped(Box::new(Striped {
-                locks: std::array::from_fn(|_| Stripe(Mutex::new(()))),
+                locks: (0..count.min(STRIPES)).map(|_| Stripe(Mutex::new(()))).collect(),
                 keys: (0..count).map(|_| AtomicU64::new(0)).collect(),
             }))
         } else {
@@ -90,6 +100,43 @@ impl MadeSlot<'_> {
             Self::Single(keys, index) => keys[*index] = value,
             Self::Striped { key, .. } => key.store(value, Relaxed),
         }
+    }
+}
+
+#[cfg(test)]
+mod made_tests {
+    use super::{Made, STRIPES};
+
+    #[test]
+    fn unrelated_slots_can_progress_without_exposing_a_write_in_flight() {
+        let made = Made::with_stripes(STRIPES + 1, true);
+        let mut first = made.lock(0);
+        first.set(0x1234_5678_9abc_def0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(made.try_lock(0).is_none());
+                assert!(made.try_lock(STRIPES as u32).is_none());
+                made.try_lock(1).expect("independent slot").set(123);
+            });
+        });
+        drop(first);
+        made.lock(STRIPES as u32).set(456);
+        assert_eq!(made.lock(0).get(), 0x1234_5678_9abc_def0);
+        assert_eq!(made.lock(1).get(), 123);
+        assert_eq!(made.lock(STRIPES as u32).get(), 456);
+    }
+
+    #[test]
+    fn single_lock_still_serializes_slots_and_preserves_keys() {
+        let made = Made::with_stripes(2, false);
+        let mut first = made.lock(0);
+        first.set(42);
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(made.try_lock(1).is_none()));
+        });
+        drop(first);
+        assert_eq!(made.lock(0).get(), 42);
+        assert_eq!(made.lock(1).get(), 0);
     }
 }
 

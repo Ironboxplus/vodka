@@ -439,6 +439,52 @@ impl OwnedIndex {
             .collect()
     }
 
+    /// The taken buffers sharing a byte with `[at, at + len)`, (start, end)
+    /// each in order: the bounds a mirror of title memory must avoid
+    /// (issue #266: windows over them show title memory's stale bytes).
+    fn taken_ranges(&self, at: usize, len: usize) -> Vec<(usize, usize)> {
+        let end = at.saturating_add(len.max(1));
+        if let Some(snap) = self.fast.snapshot() {
+            if snap.taken_count == 0 || !(snap.taken_min < end && at < snap.taken_max) {
+                return Vec::new();
+            }
+            if snap.taken_count == 1 {
+                return vec![(snap.taken_min, snap.taken_max)];
+            }
+        }
+        let mut out: Vec<(usize, usize)> = meeting(&self.read().map, at, end)
+            .filter(|r| r.2 == Owner::Taken)
+            .map(|r| (r.0, r.1))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// The taken-free gap holding `[address, address + len)`: `(lo, hi)` with
+    /// `lo <= address` and `address + len <= hi`, bounded by the taken
+    /// buffers around it (`0` below the first, `usize::MAX` above the last).
+    /// `None` if the range itself touches a taken buffer: no faithful
+    /// window of title memory covers it (issue #266).
+    fn taken_gap(&self, address: usize, len: usize) -> Option<(usize, usize)> {
+        let end = address.saturating_add(len.max(1));
+        let map = &self.read().map;
+        if meeting(map, address, end).any(|r| r.2 == Owner::Taken) {
+            return None;
+        }
+        let lo = map
+            .range(..address)
+            .rev()
+            .find(|(_, v)| v.1 == Owner::Taken)
+            .map(|(_, v)| v.0)
+            .unwrap_or(0);
+        let hi = map
+            .range(address..)
+            .find(|(_, v)| v.1 == Owner::Taken)
+            .map(|(&s, _)| s)
+            .unwrap_or(usize::MAX);
+        Some((lo, hi))
+    }
+
     fn pool_ranges(&self) -> Vec<(usize, usize)> {
         if let Some(snap) = self.fast.snapshot() {
             if snap.pool_count == 0 {
@@ -871,6 +917,19 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
 pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     OWNED.taken_meeting(at, len)
+}
+
+/// The taken buffers sharing a byte with `[at, at + len)`, (start, end)
+/// each in order.
+pub(crate) fn taken_ranges(at: usize, len: usize) -> Vec<(usize, usize)> {
+    OWNED.taken_ranges(at, len)
+}
+
+/// The taken-free gap holding `[address, address + len)`, bounded by the
+/// taken buffers around it: `None` if the range itself touches a taken
+/// buffer.
+pub(crate) fn taken_gap(address: usize, len: usize) -> Option<(usize, usize)> {
+    OWNED.taken_gap(address, len)
 }
 
 /// The buffer at `[start, start + len)` of the write-combined heap is the
@@ -2216,6 +2275,68 @@ mod tests {
             });
         });
         assert_eq!(snap.copy_u64(), Some(vec![(0x1000, 0x2000), (0x3000, 0x4000)]));
+    }
+
+    /// `taken_ranges` bounds and `taken_gap` clipping for issue #266:
+    /// mirrors of title memory must avoid taken buffers, and an ask inside
+    /// one gets no window.
+    #[test]
+    fn taken_ranges_and_gap_bound_mirrors_around_taken_buffers() {
+        let idx = OwnedIndex::new();
+        // Empty table: nothing met, the whole space is the gap.
+        assert!(idx.taken_ranges(0x1000, 0x1000).is_empty());
+        assert_eq!(idx.taken_gap(0x1000, 0x1000), Some((0, usize::MAX)));
+
+        // A pool reservation is not a taken buffer, and is ignored by both.
+        {
+            let mut t = idx.write();
+            t.map.insert(0x5000, (0x8000, Owner::Pool));
+            assert!(t.insert_taken(0x2000, 0x3000));
+            assert!(t.insert_taken(0x4000, 0x5000));
+            assert!(t.insert_taken(usize::MAX - 0x10, usize::MAX));
+            t.recompute_bounds();
+            idx.fast.publish(&t);
+        }
+
+        // Ranges met: exact bounds, in order, pools excluded. Ranges only
+        // adjacent to a taken buffer meet nothing.
+        assert_eq!(idx.taken_ranges(0x1000, 0x2000), vec![(0x2000, 0x3000)]);
+        assert_eq!(
+            idx.taken_ranges(0x1000, 0x8000),
+            vec![(0x2000, 0x3000), (0x4000, 0x5000)]
+        );
+        assert_eq!(
+            idx.taken_ranges(usize::MAX - 0x20, 0x20),
+            vec![(usize::MAX - 0x10, usize::MAX)]
+        );
+        assert!(idx.taken_ranges(0x5000, 0x1000).is_empty());
+        assert!(idx.taken_ranges(0x3000, 0x1000).is_empty());
+
+        // Gaps: bounded by the taken buffers around them.
+        assert_eq!(idx.taken_gap(0x1000, 0x1000), Some((0, 0x2000)));
+        assert_eq!(idx.taken_gap(0x3000, 0x1000), Some((0x3000, 0x4000)));
+        assert_eq!(idx.taken_gap(0x6000, 0x1000), Some((0x5000, usize::MAX - 0x10)));
+
+        // Touching or inside a taken buffer: no gap.
+        assert_eq!(idx.taken_gap(0x2000, 1), None);
+        assert_eq!(idx.taken_gap(0x2FFF, 1), None);
+        assert_eq!(idx.taken_gap(0x1FFF, 2), None);
+        assert_eq!(idx.taken_gap(0x2FFF, 0x1001), None);
+        assert_eq!(idx.taken_gap(usize::MAX - 0x10, 1), None);
+
+        // A single taken buffer exercises the snapshot fast paths.
+        let one = OwnedIndex::new();
+        {
+            let mut t = one.write();
+            assert!(t.insert_taken(0x9000, 0xA000));
+            t.recompute_bounds();
+            one.fast.publish(&t);
+        }
+        assert_eq!(one.taken_ranges(0x9500, 0x100), vec![(0x9000, 0xA000)]);
+        assert!(one.taken_ranges(0xB000, 0x100).is_empty());
+        assert_eq!(one.taken_gap(0x1000, 0x100), Some((0, 0x9000)));
+        assert_eq!(one.taken_gap(0xB000, 0x100), Some((0xA000, usize::MAX)));
+        assert_eq!(one.taken_gap(0x9500, 0x100), None);
     }
 
     #[test]

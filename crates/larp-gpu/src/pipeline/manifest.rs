@@ -12,6 +12,7 @@
 //! title pipeline's key only for one build of everything between them: the
 //! executable (translator, root signatures, the host's description of the
 //! state), the translation's settings ([`translation_settings`]), the
+//! screen effects left out (`crate::shader_cache::postfx_asked`), the
 //! shader replacements, the static samplers' places (`super::samplers`), the
 //! host's D3D12 runtime and the environment's switches. The file holds a hash
 //! of all of them ([`Parts`]); a file of another identity is not read, and the
@@ -40,6 +41,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use larp_shader::emit::Strips;
+
 const FILE: &str = "warm-manifest-v1.bin";
 const MAGIC: &[u8; 8] = b"VICMAN01";
 /// The first of the identity's parts: a change of the format or of what a
@@ -52,8 +55,24 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 126] = [
+const RUNTIME_ONLY: &[&str] = &[
+    "LARP_UPLOAD_ARENA_SHARED",
+    "LARP_UPLOAD_ARENA_AHEAD",
+    "LARP_HEAP_GROW_ONE",
+    "LARP_UPLOAD_HEAP_RETAIN",
+    "LARP_ASYNC_RESIDENT",
+    "LARP_MIPS_READ_POOL",
+    "LARP_TEXTURE_ALLOC_INFO_CACHE",
+    "LARP_TEXHEAP_FAST_SEARCH",
+    "LARP_THIN_PRIORITY",
+    "LARP_THIN_CORES",
+    "LARP_BG_ECORES",
+    "LARP_PIPELINE_BANNER",
+    "LARP_IN_WORLD_PIPELINE_WORKERS",
+    "LARP_HITCH_MS",
+    "LARP_RR_PREWARM_SR",
     "LARP_PRELOAD",
+    "LARP_PRELOAD_NO_DEPTH",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
@@ -73,6 +92,7 @@ const RUNTIME_ONLY: [&str; 126] = [
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    "LARP_SUBMIT_AHEAD",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
     "LARP_WEATHER_FIX",
@@ -80,6 +100,7 @@ const RUNTIME_ONLY: [&str; 126] = [
     "LARP_TEARING",
     "LARP_NO_TEARING",
     "LARP_MOUSE_RAW_THREAD",
+    "LARP_INPUT_SCRIPT",
     "LARP_INCREMENTAL_CACHE",
     "LARP_PREWARM_MODE",
     "LARP_RECOMPILE_TARGETS",
@@ -93,11 +114,13 @@ const RUNTIME_ONLY: [&str; 126] = [
     "LARP_DLSS_PRESET",
     "LARP_DLSS_INT8",
     "LARP_DLSS_INT8_DIR",
+    "LARP_DLSS_KEEP_SR",
     "LARP_STREAMLINE_DIR",
     "LARP_MFG_UNLOCKER",
     "LARP_FSR_PATH",
     "LARP_XESS_PATH",
     "LARP_XESS_FG",
+    "LARP_MNK",
     "LARP_MNK_BINDINGS",
     "LARP_OVERLAY_THEME",
     "LARP_RESOLUTION",
@@ -112,23 +135,26 @@ const RUNTIME_ONLY: [&str; 126] = [
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
     "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_TRIGGER_RUMBLE",
     "LARP_DS_LIGHTBAR",
+    "LARP_DS_TOUCHPAD",
+    "LARP_DS_SDL",
     "LARP_DSTORAGE_CACHE_GB",
     "LARP_UPSCALER_SCALE",
     "LARP_PIPELINE_WORKERS",
     "LARP_BULK_PHYS_THROTTLE",
     "LARP_MIP_BIAS",
-    "LARP_IN_WORLD_PIPELINE_WORKERS",
     "LARP_WAIT_PIPELINES",
     "LARP_PROMPTS",
     "LARP_NO_MODS",
     "LARP_THROTTLE_NV_COMPILER",
     "LARP_NV_COMPILER_PRIO",
-    // Host memory / alias-pool / submission-gap / BCPack runtime switches:
+    // Host memory / alias-pool / submission-gap / v0.6.x / BCPack runtime switches:
     // never alter DXIL or D3D12 PSO blobs.
     "LARP_ALIAS_SHARE",
     "LARP_ALIAS_OVERLAP_LIMIT",
     "LARP_ALIAS_LET_GO",
+    "LARP_ALIAS_TILED",
     "LARP_RESIDENCY_ALIAS_POOL",
     "LARP_CARD_SHED",
     "LARP_TEXTURE_DETAIL",
@@ -141,6 +167,17 @@ const RUNTIME_ONLY: [&str; 126] = [
     "LARP_HEAP_SCATTER",
     "LARP_HEAP_SCATTER_MIN",
     "LARP_COALESCE_SENDS",
+    "LARP_HEAP_DIRECT",
+    "LARP_OBJECT_DIRECT",
+    "LARP_BARRIER_MERGE",
+    "LARP_SHED_DXIL",
+    "LARP_COMPACT_TEXTURES",
+    "LARP_GPU_DETILE",
+    "LARP_LATEWARP_PATH",
+    "LARP_SHADOW_SLABS",
+    "LARP_INFLATE_CACHE_MB",
+    "LARP_INFLATE_STATS",
+    "LARP_HIDE_PAD_CURSOR",
     "LARP_MEM_LOG",
     "LARP_SWEEP",
     "LARP_BURY_LAG",
@@ -163,6 +200,8 @@ const RUNTIME_ONLY: [&str; 126] = [
     "LARP_DRIVER_CACHE_TRIM",
     "LARP_ARENA_KEEP",
     "LARP_GPU_TIMING",
+    "LARP_D3D12_DRED",
+    "LARP_NAME_OBJECTS",
     "LARP_MODS_DIR",
     // User-facing title/display/upscaler/FG/Reflex settings env overrides:
     // never alter DXIL or D3D12 PSO blobs.
@@ -190,7 +229,7 @@ const RUNTIME_ONLY: [&str; 126] = [
     "LARP_HEAT_HAZE",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -542,6 +581,10 @@ struct Parts {
     /// The translation's settings ([`translation_settings`]); its sources
     /// are in [`Parts::exe`].
     translation: [u8; 32],
+    /// The screen effects left out (`crate::shader_cache::postfx_asked`):
+    /// given by the settings file, not the environment, they change the
+    /// translation of the programs they strip and drop their replacements.
+    postfx: Strips,
     diagnostics: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
     replacements: [u8; 32],
@@ -565,6 +608,8 @@ impl Parts {
         part(&self.dir);
         part(&self.exe);
         part(&self.translation);
+        let postfx = self.postfx;
+        part(&[postfx.vignette, postfx.gradient, postfx.dof, postfx.heat_haze].map(u8::from));
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
         part(self.samplers);
@@ -620,6 +665,10 @@ fn parts_without_exe(dir: &Path) -> Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         exe: [0u8; 32],
         translation: translation_settings(),
+        // `Parts::identity()` hashes `postfx` unconditionally (matching upstream),
+        // while `Parts::env_identity()` keeps `VODKA-ENV-ID-V1` byte-compatible
+        // because `translation_settings()` already hashes non-default postfx strips.
+        postfx: crate::shader_cache::postfx_asked(),
         diagnostics: cfg!(feature = "diagnostics"),
         replacements: [0u8; 32],
         // After the host is made: its device primes the samplers.
@@ -776,6 +825,7 @@ mod tests {
             dir: b"F:/cache/pipelines/blobs".to_vec(),
             exe: [1; 32],
             translation: [2; 32],
+            postfx: Strips::default(),
             diagnostics: false,
             replacements: [3; 32],
             samplers: b"title places",
@@ -794,10 +844,14 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 12] = [
+        let flips: [(&str, Flip); 16] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
+            ("depth of field left out", |p| p.postfx.dof = true),
+            ("vignette left out", |p| p.postfx.vignette = true),
+            ("dark edges left out", |p| p.postfx.gradient = true),
+            ("heat haze left out", |p| p.postfx.heat_haze = true),
             ("diagnostics", |p| p.diagnostics = true),
             ("replacements", |p| p.replacements[5] ^= 1),
             ("samplers refused", |p| p.samplers = b"this run's places"),
@@ -821,16 +875,45 @@ mod tests {
     #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
+            "LARP_UPLOAD_ARENA_SHARED", "LARP_UPLOAD_ARENA_AHEAD", "LARP_HEAP_GROW_ONE", "LARP_UPLOAD_HEAP_RETAIN",
+            "LARP_ASYNC_RESIDENT", "LARP_MIPS_READ_POOL", "LARP_TEXTURE_ALLOC_INFO_CACHE", "LARP_TEXHEAP_FAST_SEARCH",
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
-            "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_VSYNC", "LARP_TEARING", "larp_log", "PATH", "LARPX",
+            "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_VSYNC", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
         assert_eq!(names, [&b"LARP_PRELOADX"[..], b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+    }
+
+    #[test]
+    fn runtime_changes_reuse_entries_but_description_inputs_do_not() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let with = |key: &str| {
+            let mut changed = base.clone();
+            changed.env.extend(blob_env([(OsString::from(key), OsString::from("1"))].into_iter()));
+            decode(&bytes, &changed.identity())
+        };
+        for key in [
+            "LARP_NO_TEARING", "LARP_PERF_OVERLAY", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
+            "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
+            "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
+            "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_SUBRENDER_WORKERS",
+            "LARP_ASYNC_COMPUTE",
+        ] {
+            let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+        for key in [
+            "LARP_INPUT_SCRIPT_2", "LARP_DS_UNKNOWN", "LARP_MIP_BIAS", "LARP_SHADER_REPLACE", "LARP_DLSS_INT8",
+            "LARP_MFG_UNLOCKER", "LARP_RT", "VKD3D_CONFIG",
+        ] {
+            assert!(with(key).is_none(), "{key} must stay in the identity");
+        }
     }
 
     #[test]

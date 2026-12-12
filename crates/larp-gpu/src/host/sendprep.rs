@@ -34,7 +34,7 @@ fn min_weight() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| {
-                let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+                let logical = crate::host::effective_frame_threads();
                 if logical <= 12 { 512 } else { 384 }
             })
     })
@@ -84,7 +84,7 @@ fn name(m: u8) -> &'static str {
 fn parts() -> usize {
     static PARTS: OnceLock<usize> = OnceLock::new();
     *PARTS.get_or_init(|| {
-        let default = if std::thread::available_parallelism().map_or(8, |n| n.get()) <= 12 {
+        let default = if crate::host::effective_frame_threads() <= 12 {
             2usize
         } else {
             3usize

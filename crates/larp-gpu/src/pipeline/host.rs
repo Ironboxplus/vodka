@@ -853,6 +853,11 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad, fallback)?;
         }
+        let dxils: Vec<Option<Arc<[u8]>>> = stages.iter().map(|&(s, _, quad)| s.dxil_bytes(quad, fallback)).collect();
+        if dxils.iter().any(Option::is_none) {
+            tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
+            return None;
+        }
         if compute.is_none() && g.is_none() {
             return refuse("graphics state not kept (plain description)", shaders);
         }
@@ -1071,11 +1076,8 @@ impl HostPipeline {
                 let Some(vs_t) = translation(vs_shader, vs_quad, fallback) else {
                     return false;
                 };
-                let ps_dxil = stages
-                    .get(1)
-                    .and_then(|&(ps_shader, _, ps_quad)| translation(ps_shader, ps_quad, fallback))
-                    .map(|t| t.host.dxil.as_slice());
-                zero_gs_rect_eligible(&vs_shader.hash, vs_t.replaced, &vs_t.host.dxil, ps_dxil)
+                let ps_dxil = dxils.get(1).and_then(|o| o.as_deref());
+                zero_gs_rect_eligible(&vs_shader.hash, vs_t.replaced, dxils[0].as_deref().unwrap_or(&[]), ps_dxil)
             });
         let has_inputs =
             compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
@@ -1105,11 +1107,11 @@ impl HostPipeline {
             Cow::Owned(combined)
         };
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad, fallback)).map_or(
+            dxils.get(i).and_then(|o| o.as_deref()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
+                |bytes| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
                 },
             )
         };
@@ -1272,9 +1274,8 @@ impl HostPipeline {
         // vertices), eliminating NVIDIA Ampere's GS VPC/serializer overhead.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES && !zero_gs_rect {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad, fallback));
-            let vs = &translation(stages[0].0, stages[0].2, fallback)?.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let vs = dxils[0].as_deref()?;
+            match larp_shader::emit::rect_list_gs(vs, dxils.get(1).and_then(|o| o.as_deref())) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }

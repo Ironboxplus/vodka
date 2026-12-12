@@ -6,8 +6,8 @@
  * included, keep working. The rules this file follows (from Downhill Revived):
  *   - a dark frame (title bar, rail, footer) around a slightly lighter page;
  *   - filled controls with no outlines, one corner radius (--r) for all of them;
- *   - big page title, label-left / control-right rows on hairlines;
- *   - the main action (Play / Stop) always in the footer, bottom right;
+ *   - big page title, label then control on hairline-separated rows;
+ *   - the main action (Play / Stop) always at the end of the footer;
  *   - the italic wordmark is the only slanted thing.
  * Sizes are for a 1040x700 window; main.ts zooms the whole page with the window.
  * ============================================================================ */
@@ -64,6 +64,40 @@
 :root[lang="ko"] {
   --font-sans: Archivo, "Segoe UI Variable Text", "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
   --font-display: Archivo, "Segoe UI Variable Display", "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
+}
+
+html[dir="rtl"] {
+  /* Archivo covers the Latin wordmark. Use local Arabic faces for the UI. */
+  --font-sans: "Segoe UI", "Noto Sans Arabic", Tahoma, Arial, system-ui, sans-serif;
+  --font-display: var(--font-sans);
+  --font-mono: "Cascadia Mono", Consolas, "Segoe UI", "Noto Sans Arabic", Tahoma, monospace;
+}
+
+html[dir="rtl"] .wordmark {
+  --font-display: Archivo, "Segoe UI", sans-serif;
+  font-family: var(--font-display);
+}
+
+html[dir="rtl"] :is(
+  .page-title, .card-title, .section-title, .live-stat-label, .shader-counter dt,
+  .adv-section-title, .adv-group-title, .drawer-head-title, .drawer-section-label, .btn-launch
+) {
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+html[dir="rtl"] :is(.page-title, .rail-link-text, .preset-name, .preset-tagline) {
+  line-height: 1.45;
+}
+
+html[dir="rtl"] :is(
+  .setting-desc, .quick-hint, .step-copy small, .kb-toolbar-hint, .kb-capture-prompt,
+  .runtimes-dir-text, .runtime-files-note, .path-state-inline, .rail-link-text small,
+  .section-title, .adv-section-title, .adv-group-title, .live-stat-label, .shader-counter dt,
+  .drawer-section-label, .swatch-field-label, .token-row-label, .preset-tagline, .runtime-tag
+) {
+  font-size: 13px;
+  line-height: 1.6;
 }
 
 html,
@@ -152,6 +186,8 @@ select:disabled {
   background: var(--frame);
   border: 0;
   padding: 0 12px 14px;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .wordmark {
@@ -175,7 +211,8 @@ select:disabled {
 
 .wordmark-by {
   align-self: flex-start;
-  padding: 2px 7px 2px 6px;
+  padding-block: 2px;
+  padding-inline: 6px 7px;
   border-radius: 4px;
   background: var(--accent);
   color: var(--accent-fg);
@@ -188,6 +225,10 @@ select:disabled {
 
 .rail-nav {
   gap: 3px;
+}
+
+.nav-meta:not(:has(> :not([hidden]))) {
+  display: none;
 }
 
 .nav-item {
@@ -257,7 +298,7 @@ select:disabled {
   background: var(--link-bg);
   color: #fff;
   cursor: pointer;
-  text-align: left;
+  text-align: start;
   transition: background 120ms ease;
 }
 
@@ -307,6 +348,16 @@ select:disabled {
   white-space: nowrap;
 }
 
+html[dir="rtl"] :is(.nav-label, .rail-link-text strong, .rail-link-text small, .rail-update-label) {
+  white-space: normal;
+  line-height: 1.35;
+}
+
+html[dir="rtl"] .nav-item {
+  height: auto;
+  min-height: 42px;
+}
+
 /* the version card at the bottom of the rail, like DHR's rider card */
 .rail-update-btn {
   min-height: 46px;
@@ -347,7 +398,7 @@ select:disabled {
 /* page */
 .workspace {
   background: var(--page);
-  border-radius: var(--radius-md) 0 0 0;
+  border-start-start-radius: var(--radius-md);
 }
 
 .canvas {
@@ -409,7 +460,7 @@ select:disabled {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 0 18px 0 24px;
+  padding-inline: 24px 18px;
   background: var(--frame);
   border-top: 1px solid var(--line);
 }
@@ -421,15 +472,16 @@ select:disabled {
   align-items: center;
   gap: 10px;
   height: 40px;
-  padding: 0 10px 0 4px;
-  margin-left: -4px;
+  padding-block: 0;
+  padding-inline: 4px 10px;
+  margin-inline-start: -4px;
   border: 0;
   border-radius: var(--r);
   background: transparent;
   color: var(--fg-muted);
   font-size: 13.5px;
   font-weight: 600;
-  text-align: left;
+  text-align: start;
 }
 
 .foot-status:hover {
@@ -572,7 +624,7 @@ select:disabled {
 
 .link-btn {
   padding: 4px 8px;
-  margin-right: -8px;
+  margin-inline-end: -8px;
   border-radius: var(--r-in);
   color: var(--fg-muted);
   font-size: 13px;
@@ -608,17 +660,28 @@ select:disabled {
 }
 
 .select-native {
-  padding-right: 34px;
+  padding-inline-end: 34px;
 }
 
 .select-chevron {
-  right: 11px;
+  inset-inline-end: 11px;
   width: 14px;
   height: 14px;
 }
 
 .select-native option {
   background: var(--bg-elevated);
+}
+
+/* Width precedes height even in RTL. Keep the arrow on the wrapper's end. */
+html[dir="rtl"] .select-native[data-option="resolution"] option:not([value="default"]) {
+  direction: ltr;
+}
+
+html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not([value="default"])) {
+  direction: ltr;
+  padding-inline: 34px 12px;
+  text-align: end;
 }
 
 .segmented {
@@ -664,7 +727,7 @@ select:disabled {
 
 .switch-track::after {
   top: 3px;
-  left: 3px;
+  inset-inline-start: 3px;
   width: 18px;
   height: 18px;
   background: var(--fg-muted);
@@ -678,7 +741,7 @@ select:disabled {
 }
 
 .switch input:checked + .switch-track::after {
-  transform: translateX(18px);
+  transform: translateX(calc(var(--inline-sign) * 18px));
   background: #ffffff;
 }
 
@@ -735,22 +798,24 @@ select:disabled {
   border: 0;
   border-radius: var(--r);
   background: var(--accent-soft);
-  box-shadow: inset 3px 0 0 var(--accent);
+  box-shadow: inset calc(var(--inline-sign) * 3px) 0 0 var(--accent);
 }
 
 .notice {
-  padding: 12px 14px 12px 18px;
+  padding-block: 12px;
+  padding-inline: 18px 14px;
   margin-bottom: 18px;
   font-size: 13.5px;
 }
 
 .notice.error {
   background: color-mix(in srgb, var(--danger) 12%, transparent);
-  box-shadow: inset 3px 0 0 var(--danger);
+  box-shadow: inset calc(var(--inline-sign) * 3px) 0 0 var(--danger);
 }
 
 .callout {
-  padding: 14px 16px 14px 18px;
+  padding-block: 14px;
+  padding-inline: 18px 16px;
   margin: 10px 0 4px;
 }
 
@@ -763,7 +828,8 @@ select:disabled {
 }
 
 .update-banner {
-  padding: 14px 16px 14px 18px;
+  padding-block: 14px;
+  padding-inline: 18px 16px;
   margin-bottom: 18px;
 }
 
@@ -812,8 +878,9 @@ select:disabled {
 .quick-item {
   display: flex;
   flex-direction: row;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 20px;
+  gap: 8px 20px;
   min-height: 54px;
   padding: 6px 0;
   background: transparent;
@@ -821,7 +888,7 @@ select:disabled {
 }
 
 .quick-copy {
-  flex: 1;
+  flex: 1 1 180px;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -844,7 +911,8 @@ select:disabled {
 
 .quick-pair {
   flex: none;
-  flex-wrap: nowrap;
+  max-width: 100%;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
 }
@@ -856,9 +924,16 @@ select:disabled {
   flex: none;
 }
 
+.quick-pair .select-wrap:has([data-option="resolution"]),
+.quick-pair .select-wrap:has([data-setting="upscaler_mode"]) {
+  width: 260px;
+  max-width: 100%;
+}
+
 .mfg-inline-bar {
   margin-top: 14px;
-  padding: 12px 14px 12px 16px;
+  padding-block: 12px;
+  padding-inline: 16px 14px;
   border: 0;
   border-radius: var(--r);
   background: var(--raise);
@@ -867,7 +942,7 @@ select:disabled {
 .mfg-inline-bar.is-missing {
   border: 0;
   background: var(--accent-soft);
-  box-shadow: inset 3px 0 0 var(--accent);
+  box-shadow: inset calc(var(--inline-sign) * 3px) 0 0 var(--accent);
 }
 
 .mfg-inline-info {
@@ -897,7 +972,7 @@ select:disabled {
 
 .live-stat:first-child {
   background: var(--accent-soft);
-  box-shadow: inset 3px 0 0 var(--accent);
+  box-shadow: inset calc(var(--inline-sign) * 3px) 0 0 var(--accent);
 }
 
 .live-stat-label {
@@ -919,7 +994,7 @@ select:disabled {
 }
 
 .live-stat-val small {
-  margin-left: 5px;
+  margin-inline-start: 5px;
   font-size: 14px;
   font-weight: 650;
   letter-spacing: 0;
@@ -1041,14 +1116,16 @@ select:disabled {
 
 .tabs-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
-  gap: 12px;
+  gap: 4px 12px;
   border-bottom: 1px solid var(--line);
   margin-bottom: 4px;
 }
 
 .underline-tabs {
-  flex: 1;
+  flex: 1 1 300px;
+  flex-wrap: wrap;
   min-width: 0;
   gap: 2px;
   border: 0;
@@ -1072,6 +1149,7 @@ select:disabled {
 }
 
 .settings-header-right {
+  margin-inline-start: auto;
   padding-bottom: 6px;
 }
 
@@ -1089,6 +1167,7 @@ select:disabled {
 }
 
 .setting-row {
+  grid-template-columns: minmax(min(35%, 230px), 1fr) auto;
   gap: 20px;
   min-height: 60px;
   padding: 10px 0;
@@ -1107,6 +1186,28 @@ select:disabled {
 
 .setting-control-cell.wide {
   width: 232px;
+}
+
+.setting-control-cell,
+.runtime-actions {
+  min-width: 0;
+}
+
+.setting-control-cell .revert-btn {
+  flex: none;
+}
+
+.setting-control-cell.wide:has([data-option="resolution"]),
+.setting-control-cell.wide:has([data-setting="upscaler_mode"]) {
+  width: 300px;
+}
+
+.setting-info,
+.runtime-info,
+.runtime-progress-meta,
+.setup-extra-issue,
+.fact-item {
+  overflow-wrap: anywhere;
 }
 
 .adv-section-title,
@@ -1149,7 +1250,7 @@ select:disabled {
 }
 
 .search-wrap .input {
-  padding-left: 34px;
+  padding-inline-start: 34px;
 }
 
 .theme-chip {
@@ -1207,7 +1308,7 @@ select:disabled {
 }
 
 .kb-pill-remove {
-  border-left: 1px solid var(--line);
+  border-inline-start: 1px solid var(--line);
 }
 
 .kb-add-btn {
@@ -1218,7 +1319,12 @@ select:disabled {
 }
 
 .kb-capture-box {
+  flex-wrap: wrap;
   border-radius: var(--r-in);
+}
+
+.kb-capture-prompt {
+  white-space: normal;
 }
 
 .kb-pad-tag {
@@ -1258,6 +1364,7 @@ select:disabled {
 }
 
 .runtime-row {
+  grid-template-columns: minmax(min(40%, 280px), 1fr) auto;
   padding: 16px 0;
   border-top: 1px solid var(--line);
 }
@@ -1269,6 +1376,24 @@ select:disabled {
 
 .runtime-detail {
   font-size: 13px;
+}
+
+.runtimes-summary-top {
+  flex-wrap: wrap;
+}
+
+.runtimes-dir-text:not(:has(+ [data-action="copy-runtime-dir"])),
+.setup-step:not(.done) .step-copy small {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-family: var(--font-sans);
+}
+
+.runtime-actions .btn,
+.drawer-foot .btn {
+  height: auto;
+  min-height: 32px;
+  white-space: normal;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1300,9 +1425,14 @@ select:disabled {
 }
 
 .console-surface {
+  min-height: 110px;
   border: 0;
   border-radius: var(--radius-md);
   background: var(--well);
+}
+
+.canvas.is-console {
+  overflow-y: auto;
 }
 
 .log-row:hover {
@@ -1315,7 +1445,7 @@ select:disabled {
 
 .palette-drawer {
   background: var(--page);
-  border-left: 1px solid var(--line);
+  border-inline-start: 1px solid var(--line);
 }
 
 .drawer-head,
@@ -1360,11 +1490,6 @@ select:disabled {
     padding: 24px 26px 22px;
   }
 
-  .quick-item {
-    flex-wrap: wrap;
-    row-gap: 8px;
-  }
-
   .quick-copy {
     flex: 1 1 220px;
   }
@@ -1385,11 +1510,20 @@ select:disabled {
   }
 
   .wordmark-by,
-  .nav-label,
-  .nav-meta,
-  .rail-link-text,
-  .rail-update-label {
+  .nav-meta {
     display: none;
+  }
+
+  /* Keep an accessible name when only the icon fits. */
+  .nav-label,
+  .rail-link-text,
+  .rail-update-label,
+  .actionbar .btn.text span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
   }
 
   .nav-item {
@@ -1403,12 +1537,32 @@ select:disabled {
     padding: 0 4px;
   }
 
-  .actionbar .btn.text span {
-    display: none;
+  .rail-update-ver {
+    font-size: 10px;
   }
 
-  .setting-row {
+  .setting-row,
+  .runtime-row {
     grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .runtime-actions,
+  .theme-presets-inline,
+  .kb-pills {
+    justify-content: flex-start;
+  }
+
+  .runtime-row.setup-row .runtime-actions {
+    align-items: flex-start;
+  }
+
+  .live-stat {
+    padding-inline: 12px;
+  }
+
+  .live-stat-val {
+    font-size: 28px;
   }
 }
 
@@ -1419,6 +1573,16 @@ select:disabled {
 
   .wordmark {
     padding-bottom: 16px;
+  }
+
+  .rail {
+    padding-bottom: 8px;
+  }
+
+  .nav-item,
+  html[dir="rtl"] .nav-item {
+    height: auto;
+    min-height: 36px;
   }
 
   .canvas-inner {
@@ -1454,10 +1618,6 @@ select:disabled {
 
 .runtimes-summary {
   min-width: 280px;
-}
-
-.runtimes-summary-top .card-title {
-  white-space: nowrap;
 }
 
 /* PC Setup */

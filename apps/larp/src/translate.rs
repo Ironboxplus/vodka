@@ -830,11 +830,17 @@ fn open_host<H>(pipelines: bool, make: impl FnOnce() -> Result<H, String>) -> Re
     pipelines.then(make).transpose().map_err(anyhow::Error::msg)
 }
 
-/// Runs `work` on `threads` threads at once, each given the one `host`.
+/// Runs `work` on `threads` threads at once, each given the one `host`,
+/// with the stack a run's translating threads have
+/// (`larp_gpu::pipeline::worker_stack_size`).
 fn pool<H: Sync>(threads: usize, host: Option<&H>, work: impl Fn(Option<&H>) + Sync) {
+    let stack = larp_gpu::pipeline::worker_stack_size();
     std::thread::scope(|s| {
         for _ in 0..threads {
-            s.spawn(|| work(host));
+            std::thread::Builder::new()
+                .stack_size(stack)
+                .spawn_scoped(s, || work(host))
+                .expect("failed to spawn thread");
         }
     });
 }
@@ -890,27 +896,75 @@ impl Batcher {
 /// The bytes of shader containers [`prepare_shaders`] holds at once, about.
 const PREPARE_BATCH: usize = 256 << 20;
 
-/// Every shader container in the files under `paths`, by its bytes.
-fn each_container(paths: &[PathBuf], mut f: impl FnMut(std::borrow::Cow<'_, [u8]>)) {
-    for root in paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file()
-                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
-            {
-                continue;
-            }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            for src in sources(&data) {
-                if let Some(bytes) = src.bytes() {
-                    f(bytes);
-                }
-            }
+fn input_files(paths: &[PathBuf]) -> impl Iterator<Item = walkdir::DirEntry> {
+    paths.iter().flat_map(walkdir::WalkDir::new).filter_map(Result::ok).filter(|entry| {
+        entry.file_type().is_file() && entry.metadata().is_ok_and(|m| m.len() <= MAX_FILE)
+    })
+}
+
+/// Visit a file's readable containers, including duplicates that can still
+/// supply a shader if another file disappears before translation.
+fn visit_containers(path: &Path, mut visit: impl FnMut(std::borrow::Cow<'_, [u8]>)) -> bool {
+    let Ok(data) = std::fs::read(path) else { return false };
+    let mut found = false;
+    for src in sources(&data) {
+        if let Some(bytes) = src.bytes() {
+            found = true;
+            visit(bytes);
         }
+    }
+    found
+}
+
+/// Count the unique shaders for progress and remember which files to revisit.
+/// The launcher displays "containers" lines before the total is known.
+fn scan_containers(paths: &[PathBuf]) -> (HashSet<blake3::Hash>, HashSet<PathBuf>) {
+    use std::io::Write as _;
+    let mut seen = HashSet::new();
+    let mut files = HashSet::new();
+    let mut last = std::time::Instant::now();
+    let mut report = |files: usize, unique: usize| {
+        if last.elapsed().as_secs() >= 2 {
+            println!("containers   scanning for shaders (files scanned: {files}, unique shaders: {unique})");
+            let _ = std::io::stdout().flush();
+            last = std::time::Instant::now();
+        }
+    };
+    println!("containers   scanning for shaders");
+    let _ = std::io::stdout().flush();
+    for (scanned, entry) in input_files(paths).enumerate() {
+        if visit_containers(entry.path(), |bytes| {
+            seen.insert(blake3::hash(&bytes));
+            report(scanned, seen.len());
+        }) {
+            files.insert(entry.into_path());
+        }
+        report(scanned + 1, seen.len());
+    }
+    (seen, files)
+}
+
+/// Walk again to preserve the size and symlink checks if the tree changed,
+/// but only reopen the files where the first pass found containers.
+fn remaining_containers(
+    paths: &[PathBuf],
+    mut files: HashSet<PathBuf>,
+    seen: &mut HashSet<blake3::Hash>,
+    mut visit: impl FnMut(Vec<u8>),
+) {
+    for entry in input_files(paths) {
+        if seen.is_empty() || files.is_empty() {
+            break;
+        }
+        let path = entry.path();
+        if !files.remove(path) {
+            continue;
+        }
+        visit_containers(path, |bytes| {
+            if seen.remove(&blake3::hash(&bytes)) {
+                visit(bytes.into_owned());
+            }
+        });
     }
 }
 
@@ -941,14 +995,7 @@ pub fn prepare_shaders(
     );
     let _ = std::io::stdout().flush();
 
-    // First pass: count the unique shader containers across all input paths
-    // so we report accurate PROGRESS done/total counts, keeping only their
-    // hashes.
-    let mut seen: HashSet<blake3::Hash> = HashSet::new();
-    each_container(&paths, |bytes| {
-        seen.insert(blake3::hash(&bytes));
-    });
-
+    let (mut seen, files) = scan_containers(&paths);
     let total = seen.len();
     println!("PROGRESS 0/{total}");
     let _ = std::io::stdout().flush();
@@ -1001,10 +1048,8 @@ pub fn prepare_shaders(
 
     // Second pass: the containers counted, each once, a batch at a time.
     let mut batcher = Batcher::new(PREPARE_BATCH);
-    each_container(&paths, |bytes| {
-        if seen.remove(&blake3::hash(&bytes))
-            && let Some(batch) = batcher.push(bytes.into_owned())
-        {
+    remaining_containers(&paths, files, &mut seen, |bytes| {
+        if let Some(batch) = batcher.push(bytes) {
             prepare(&batch);
         }
     });
@@ -1082,6 +1127,61 @@ mod tests {
         assert_eq!(worker_threads(Some(3), 32, true, |n| n), 3);
         assert_eq!(worker_threads(Some(0), 32, true, |_| 0), 1);
         assert_eq!(worker_threads(None, 1, false, |n| n), 1);
+    }
+
+    #[test]
+    fn scan_revisits_only_shader_files_and_keeps_duplicate_sources_as_fallbacks() -> std::io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("vodka-scan-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let mut shader = [0u8; 32];
+        shader[..4].copy_from_slice(b"DXBC");
+        shader[24] = 32;
+        let first = root.join("first");
+        let other = root.join("other");
+        let copy = root.join("copy");
+        std::fs::write(&first, shader)?;
+        std::fs::write(&other, b"invalid DXBC")?;
+        std::fs::write(&copy, [shader, shader].concat())?;
+
+        let paths = [first.clone(), other.clone(), copy.clone()];
+        let (mut seen, files) = scan_containers(&paths);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(files.len(), 2);
+        assert!(files.contains(&first) && files.contains(&copy));
+        std::fs::remove_file(first)?;
+        let mut changed = shader;
+        changed[4] = 1;
+        std::fs::write(&copy, [changed, shader, shader].concat())?;
+        let mut prepared = Vec::new();
+        remaining_containers(&paths, files, &mut seen, |bytes| prepared.push(bytes));
+        assert_eq!(prepared, [shader]);
+        assert!(seen.is_empty());
+        std::fs::remove_file(other)?;
+        std::fs::remove_file(copy)?;
+        std::fs::remove_dir(root)
+    }
+
+    #[test]
+    fn scan_finds_packed_shaders_in_nested_files() -> std::io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("vodka-packed-{}-{nonce}", std::process::id()));
+        let dir = root.join("nested");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("archive");
+        // A raw deflate stream containing a 32-byte DXBC header with no parts.
+        let archive = b"SGD5\x00\x32\x17\0\0\0\xe7\xdc\x0d\0\x17\0\0\0\x20\0\0\0\x73\x89\x70\x72\x66\xc0\x02\x14\xa0\x34\x00";
+        std::fs::write(&path, archive)?;
+        let paths = [root.clone()];
+        let (mut seen, files) = scan_containers(&paths);
+        assert_eq!(seen.len(), 1);
+        let mut prepared = Vec::new();
+        remaining_containers(&paths, files, &mut seen, |bytes| prepared.push(bytes));
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(Container::parse(&prepared[0]).unwrap().size, 32);
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        std::fs::remove_dir(root)
     }
 
     #[test]
