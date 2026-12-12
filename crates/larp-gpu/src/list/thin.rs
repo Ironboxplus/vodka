@@ -845,6 +845,128 @@ pub(crate) fn submitted_as(this: This) -> This {
 /// blocking submission to the front of [`READY`] ahead of next-frame lists,
 /// and lets the submitting thread steal & translate any queued recording in
 /// the batch before ever sleeping on a condvar.
+/// Detached thin-list recordings taken on a title thread for `LARP_SUBMIT_AHEAD`
+/// without waiting for `larp-list-*` translation to complete. Dropping `Taken`
+/// after `finish_taken` + `list::detach` releases the recordings cleanly.
+pub(crate) struct Taken {
+    slots: Vec<Arc<Recording>>,
+}
+
+/// Whether every non-null list in `lists` is a thin front list eligible for
+/// non-blocking handoff to `larp-submit-ahead`.
+pub(crate) fn all_front(lists: &[This]) -> bool {
+    !lists.is_empty() && lists.iter().all(|&l| l.is_null() || is_front(l))
+}
+
+/// Closes and marks every front list in `lists` on the title thread and clones
+/// its `Arc<Recording>` without blocking on `larp-list-*` translation.
+pub(crate) fn take_submitted(lists: &[This]) -> Taken {
+    let mut slots = Vec::with_capacity(lists.len());
+    for &l in lists {
+        if l.is_null() {
+            continue;
+        }
+        let front = front(l);
+        front.close();
+        front.submitted = true;
+        if let Some(recording) = front.recording.clone() {
+            if !front.refs.is_empty() {
+                let refs = std::mem::take(&mut front.refs);
+                held(&recording.inner).refs.extend(refs);
+            }
+            slots.push(recording);
+        }
+    }
+    Taken { slots }
+}
+
+/// Promotes queued recordings in `pending` to the front of [`READY`] and
+/// translates/waits until all of them are finished.
+fn drain_pending(pending: &mut Vec<Arc<Recording>>) {
+    let mut first_claimed: Option<Arc<Recording>> = None;
+    {
+        let mut ready = held(&READY);
+        if !ready.is_empty() {
+            let mut promoted: Vec<Arc<Recording>> = Vec::new();
+            for rec in pending.iter() {
+                if !rec.done()
+                    && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec))
+                    && let Some(r) = ready.remove(pos)
+                {
+                    promoted.push(r);
+                }
+            }
+            if let Some((first, rest)) = promoted.split_first() {
+                first_claimed = Some(first.clone());
+                for r in rest.iter().rev() {
+                    ready.push_front(r.clone());
+                }
+            }
+        }
+    }
+    if let Some(rec) = first_claimed {
+        rec.run_guarded();
+    }
+    // Drain all remaining incomplete recordings: prefer stealing any
+    // queued item in this batch over sleeping on an in-flight item.
+    loop {
+        pending.retain(|r| !r.done());
+        if pending.is_empty() {
+            break;
+        }
+        let claimed = {
+            let mut ready = held(&READY);
+            let mut found = None;
+            for rec in pending.iter() {
+                if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
+                    found = ready.remove(pos);
+                    break;
+                }
+            }
+            found
+        };
+        if let Some(rec) = claimed {
+            rec.run_guarded();
+            continue;
+        }
+        // All remaining recordings are actively running on `larp-list-*`
+        // threads; wait briefly on the first one.
+        let target = &pending[0];
+        let inner = held(&target.inner);
+        if !target.done() {
+            target.waiters.fetch_add(1, AcqRel);
+            let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
+            target.waiters.fetch_sub(1, Release);
+            drop(res);
+        }
+    }
+}
+
+/// Finishes translating the recordings captured by [`take_submitted`] on
+/// `larp-submit-ahead`, returning their backing host lists alongside `taken`
+/// (which the caller keeps alive until after `list::detach` completes).
+pub(crate) fn finish_taken(taken: Taken) -> (Vec<This>, Taken) {
+    let thin_t0 = std::time::Instant::now();
+    let mut pending: Vec<Arc<Recording>> = taken
+        .slots
+        .iter()
+        .filter(|r| !r.done())
+        .cloned()
+        .collect();
+    if !pending.is_empty() {
+        drain_pending(&mut pending);
+    }
+    let mut out = Vec::with_capacity(taken.slots.len());
+    for recording in &taken.slots {
+        let back = recording.back();
+        if !back.is_null() {
+            out.push(back);
+        }
+    }
+    crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, thin_t0.elapsed().as_micros() as u64);
+    (out, taken)
+}
+
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let thin_t0 = std::time::Instant::now();
     let mut out = Vec::with_capacity(lists.len());
@@ -868,66 +990,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     if !pending.is_empty() {
-        // Promote every queued recording in this blocking submission to the
-        // front of `READY` (preserving batch order) and immediately claim one
-        // for this thread if available.
-        let mut first_claimed: Option<Arc<Recording>> = None;
-        {
-            let mut ready = held(&READY);
-            if !ready.is_empty() {
-                let mut promoted: Vec<Arc<Recording>> = Vec::new();
-                for rec in &pending {
-                    if !rec.done()
-                        && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec))
-                        && let Some(r) = ready.remove(pos)
-                    {
-                        promoted.push(r);
-                    }
-                }
-                if let Some((first, rest)) = promoted.split_first() {
-                    first_claimed = Some(first.clone());
-                    for r in rest.iter().rev() {
-                        ready.push_front(r.clone());
-                    }
-                }
-            }
-        }
-        if let Some(rec) = first_claimed {
-            rec.run_guarded();
-        }
-        // Drain all remaining incomplete recordings: prefer stealing any
-        // queued item in this batch over sleeping on an in-flight item.
-        loop {
-            pending.retain(|r| !r.done());
-            if pending.is_empty() {
-                break;
-            }
-            let claimed = {
-                let mut ready = held(&READY);
-                let mut found = None;
-                for rec in &pending {
-                    if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                        found = ready.remove(pos);
-                        break;
-                    }
-                }
-                found
-            };
-            if let Some(rec) = claimed {
-                rec.run_guarded();
-                continue;
-            }
-            // All remaining recordings are actively running on `larp-list-*`
-            // threads; wait briefly on the first one.
-            let target = &pending[0];
-            let inner = held(&target.inner);
-            if !target.done() {
-                target.waiters.fetch_add(1, AcqRel);
-                let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
-                target.waiters.fetch_sub(1, Release);
-                drop(res);
-            }
-        }
+        drain_pending(&mut pending);
     }
     let mut final_out = Vec::with_capacity(out.len());
     for (i, slot) in slots.into_iter().enumerate() {

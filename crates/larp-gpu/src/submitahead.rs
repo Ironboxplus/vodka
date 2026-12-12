@@ -42,24 +42,28 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
 
-/// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
-fn opted_value(v: &str) -> bool {
-    let v = v.trim();
-    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+/// Whether `LARP_SUBMIT_AHEAD` is enabled (`1`/`on`/`true` or unset = on;
+/// `0`/`off`/`false` = off).
+fn enabled_value(val: Option<&str>) -> bool {
+    match val.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+        _ => true,
+    }
 }
 
-/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
+/// Whether `LARP_SUBMIT_AHEAD` is active (enabled by default when late
+/// submission is active; set `LARP_SUBMIT_AHEAD=0` to disable).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
+        if !enabled_value(std::env::var("LARP_SUBMIT_AHEAD").ok().as_deref()) {
             return false;
         }
         if !crate::host::late() {
@@ -68,7 +72,7 @@ pub(crate) fn on() -> bool {
         }
         tracing::info!(
             "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
-             ExecuteCommandLists returns once host lists are detached"
+             ExecuteCommandLists returns once host lists or thin recordings are detached"
         );
         true
     })
@@ -97,6 +101,8 @@ static RAN: Condvar = Condvar::new();
 /// Lock-free mirror of [`Line::pushed`] and [`Line::done`] for [`busy`] (updated under [`LINE`]).
 static PUSHED: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
+/// Pending items waiting in [`Line::queue`] (excluding the item currently running on the worker).
+static QUEUE_LEN: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     /// True on the `larp-submit-ahead` worker thread.
@@ -107,9 +113,17 @@ fn lock() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether any queued calls have not yet finished running. False when off.
+/// Whether any queued calls have not yet finished running. False when off or on the worker itself.
 pub(crate) fn busy() -> bool {
-    on() && PUSHED.load(SeqCst) != DONE.load(SeqCst)
+    on() && !WORKER.get() && PUSHED.load(SeqCst) != DONE.load(SeqCst)
+}
+
+/// Whether at least one additional submission is already waiting in [`LINE`]
+/// behind the call currently executing on `larp-submit-ahead`. Used by
+/// `sendprep` to skip intra-call splitting when the GPU already has queued
+/// submissions ready.
+pub(crate) fn has_backlog() -> bool {
+    QUEUE_LEN.load(Acquire) > 0
 }
 
 /// Reason the title thread drained the worker ([`drain`]).
@@ -177,6 +191,7 @@ fn push(work: Work) {
     }
     line.queue.push_back((work, Instant::now()));
     line.pushed += 1;
+    QUEUE_LEN.store(line.queue.len(), Release);
     PUSHED.store(line.pushed, SeqCst);
     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
     drop(line);
@@ -232,11 +247,13 @@ fn run(work: Work) {
 fn worker() {
     WORKER.set(true);
     crate::host::frame_thread();
-    // Match the title's submit thread priority so queued submissions are not delayed behind bulk workers.
+    // Match frame/thin worker priority (`ABOVE_NORMAL`) rather than `HIGHEST`
+    // so `larp-submit-ahead` does not preempt the title's recording workers on
+    // 8C/16T laptops while still staying above bulk background threads.
     // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
     unsafe {
         use windows::Win32::System::Threading::*;
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
     loop {
         let (work, at) = {
@@ -245,6 +262,7 @@ fn worker() {
                 line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
             }
             let Some((work, at)) = line.queue.pop_front() else { continue };
+            QUEUE_LEN.store(line.queue.len(), Release);
             (work, at)
         };
         let delay = at.elapsed().as_micros() as u64;
@@ -312,21 +330,23 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, opted_value, push, wait_all};
+    use super::{Drain, Work, enabled_value, has_backlog, push, wait_all};
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn opt_in_parsing_accepts_expected_values() {
-        assert!(opted_value("1"));
-        assert!(opted_value(" 1 "));
-        assert!(opted_value("on"));
-        assert!(opted_value("ON"));
-        assert!(opted_value("true"));
-        assert!(!opted_value("0"));
-        assert!(!opted_value("off"));
-        assert!(!opted_value("false"));
-        assert!(!opted_value(""));
-        assert!(!opted_value("2"));
+    fn default_on_parsing_accepts_kill_switch_values() {
+        assert!(enabled_value(None));
+        assert!(enabled_value(Some("")));
+        assert!(enabled_value(Some("1")));
+        assert!(enabled_value(Some(" 1 ")));
+        assert!(enabled_value(Some("on")));
+        assert!(enabled_value(Some("ON")));
+        assert!(enabled_value(Some("true")));
+        assert!(!enabled_value(Some("0")));
+        assert!(!enabled_value(Some(" 0 ")));
+        assert!(!enabled_value(Some("off")));
+        assert!(!enabled_value(Some("OFF")));
+        assert!(!enabled_value(Some("false")));
     }
 
     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.
@@ -343,6 +363,7 @@ mod tests {
             })));
         }
         wait_all(Drain::Other);
+        assert!(!has_backlog());
         assert_eq!(*seen.lock().unwrap(), (0..200).collect::<Vec<_>>());
     }
 }

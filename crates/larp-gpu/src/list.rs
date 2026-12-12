@@ -2936,6 +2936,20 @@ pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
     thin::submitted(lists)
 }
 
+pub(crate) type ThinTaken = thin::Taken;
+
+pub(crate) fn thin_all_front(lists: &[This]) -> bool {
+    thin::all_front(lists)
+}
+
+pub(crate) fn thin_take_submitted(lists: &[This]) -> ThinTaken {
+    thin::take_submitted(lists)
+}
+
+pub(crate) fn thin_finish_taken(taken: ThinTaken) -> (Vec<This>, ThinTaken) {
+    thin::finish_taken(taken)
+}
+
 /// Before the title rewrites a global block's table (the caller lets one
 /// rewrite run at a time): while the returned guard lives, the persistent
 /// tables this thread writes are kept from draws being translated (none unless

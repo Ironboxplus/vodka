@@ -25,8 +25,9 @@ const REPORT: u8 = 1;
 const LIVE: u8 = 2;
 
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
-/// Defaults to 512 on <=12T CPUs and 384 on >12T CPUs to avoid over-splitting
-/// into 10+ submits/frame while CPU-bound (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
+/// Defaults to 512 on <=16T CPUs (including 8C/16T laptops) and 384 on >16T
+/// CPUs to avoid over-splitting into 8+ submits/frame while CPU-bound
+/// (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
 fn min_weight() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
@@ -35,7 +36,7 @@ fn min_weight() -> u64 {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| {
                 let logical = crate::host::effective_frame_threads();
-                if logical <= 12 { 512 } else { 384 }
+                if logical <= 16 { 512 } else { 384 }
             })
     })
 }
@@ -79,12 +80,12 @@ fn name(m: u8) -> &'static str {
 }
 
 /// `LARP_SEND_AS_PREPARED_PARTS`: the most groups a call is split into.
-/// Defaults to 2 on <=12T CPUs (cuts extra ExecuteCommandLists overhead while
-/// still overlapping GPU work) and 3 on >12T CPUs.
+/// Defaults to 2 on <=16T CPUs (cuts extra ExecuteCommandLists overhead while
+/// still overlapping GPU work) and 3 on >16T CPUs.
 fn parts() -> usize {
     static PARTS: OnceLock<usize> = OnceLock::new();
     *PARTS.get_or_init(|| {
-        let default = if crate::host::effective_frame_threads() <= 12 {
+        let default = if crate::host::effective_frame_threads() <= 16 {
             2usize
         } else {
             3usize
@@ -453,7 +454,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     }
     line_due();
     add(CALLS, 1);
-    if lists.len() < 2 {
+    if lists.len() < 2 || crate::submitahead::has_backlog() {
         add(SMALL, 1);
         return false;
     }

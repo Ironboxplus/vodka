@@ -245,32 +245,37 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
     Some(params)
 }
 
-/// Records one dispatch and leaves its output ready for CopyTextureRegion.
-/// prepare() established the pipeline and valid resource sizes first.
+/// Binds the detile compute root signature and PSO once for a wave of
+/// [`dispatch`] calls; returns `false` if the pass could not be built.
 ///
 /// # Safety
 ///
-/// The caller must provide an open graphics command list and keep `prepared`'s
-/// resources alive until the GPU finishes executing the submission.
-// SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
-pub(crate) unsafe fn record(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
-    let Some(pass) = pass() else { return };
-    // SAFETY: the caller owns an open list and live resources.
-    unsafe { record_with(pass, list, prepared) };
-}
-
-// SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
-unsafe fn record_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
-    // SAFETY: the list is open, the resources live through the submission, and
-    // prepare established row, source, and output bounds.
+/// The caller must provide an open graphics command list.
+pub(crate) unsafe fn bind_pass(list: &ID3D12GraphicsCommandList) -> bool {
+    let Some(pass) = pass() else { return false };
+    // SAFETY: open command list and static live root signature / pipeline.
     unsafe {
-        list.ResourceBarrier(&[crate::host::transition(
-            &prepared.output,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        )]);
         list.SetComputeRootSignature(&pass.root);
         list.SetPipelineState(&pass.pipeline);
+    }
+    true
+}
+
+/// Records one GPU detile dispatch without per-mip barriers or redundant
+/// PSO/root-signature binds. Call [`bind_pass`] once before a wave, transition
+/// each unique `prepared.output` arena `COMMON -> UNORDERED_ACCESS` before
+/// dispatching, and transition `UNORDERED_ACCESS -> COPY_SOURCE` after the
+/// wave's dispatches before issuing `CopyTextureRegion`.
+///
+/// # Safety
+///
+/// The caller must provide an open graphics command list with [`bind_pass`]
+/// bound, `prepared.output` in `UNORDERED_ACCESS`, and keep `prepared`'s
+/// resources alive until the GPU finishes executing the submission.
+pub(crate) unsafe fn dispatch(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
+    // SAFETY: the list is open with the detile pass bound, the resources live
+    // through the submission, and prepare established row, source, and output bounds.
+    unsafe {
         list.SetComputeRoot32BitConstants(0, 24, prepared.params.as_ptr().cast(), 0);
         list.SetComputeRootShaderResourceView(
             1,
@@ -281,6 +286,20 @@ unsafe fn record_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &
             prepared.output.GetGPUVirtualAddress() + prepared.output_at,
         );
         list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
+    }
+}
+
+#[cfg(test)]
+unsafe fn record_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
+    unsafe {
+        list.ResourceBarrier(&[crate::host::transition(
+            &prepared.output,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )]);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pipeline);
+        dispatch(list, prepared);
         list.ResourceBarrier(&[crate::host::transition(
             &prepared.output,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
