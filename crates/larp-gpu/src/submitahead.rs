@@ -89,11 +89,12 @@ enum Work {
 /// Pending calls in FIFO order, plus monotonic pushed/done counters.
 struct Line {
     queue: VecDeque<(Work, Instant)>,
+    lists_queued: usize,
     pushed: u64,
     done: u64,
 }
 
-static LINE: Mutex<Line> = Mutex::new(Line { queue: VecDeque::new(), pushed: 0, done: 0 });
+static LINE: Mutex<Line> = Mutex::new(Line { queue: VecDeque::new(), lists_queued: 0, pushed: 0, done: 0 });
 /// Signalled when work is pushed to [`LINE`].
 static GIVEN: Condvar = Condvar::new();
 /// Signalled when the worker completes work (wakes drains and full-queue waiters).
@@ -101,8 +102,9 @@ static RAN: Condvar = Condvar::new();
 /// Lock-free mirror of [`Line::pushed`] and [`Line::done`] for [`busy`] (updated under [`LINE`]).
 static PUSHED: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
-/// Pending items waiting in [`Line::queue`] (excluding the item currently running on the worker).
-static QUEUE_LEN: AtomicUsize = AtomicUsize::new(0);
+/// Pending `Work::Lists` submissions waiting in [`Line::queue`] (excluding
+/// `Work::Call` Signal/Wait entries and the item currently running on the worker).
+static LISTS_QUEUED: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     /// True on the `larp-submit-ahead` worker thread.
@@ -118,12 +120,12 @@ pub(crate) fn busy() -> bool {
     on() && !WORKER.get() && PUSHED.load(SeqCst) != DONE.load(SeqCst)
 }
 
-/// Whether at least one additional submission is already waiting in [`LINE`]
-/// behind the call currently executing on `larp-submit-ahead`. Used by
-/// `sendprep` to skip intra-call splitting when the GPU already has queued
-/// submissions ready.
+/// Whether at least one additional GPU list submission (`Work::Lists`) is
+/// already waiting in [`LINE`] behind the call currently executing on
+/// `larp-submit-ahead`. Excludes `Work::Call` (`Signal`/`Wait`) so a normal
+/// `ExecuteCommandLists` + `Signal` pair does not suppress `sendprep`.
 pub(crate) fn has_backlog() -> bool {
-    QUEUE_LEN.load(Acquire) > 0
+    LISTS_QUEUED.load(Acquire) > 0
 }
 
 /// Reason the title thread drained the worker ([`drain`]).
@@ -189,9 +191,13 @@ fn push(work: Work) {
         add(FULL, 1);
         add(FULL_US, began.elapsed().as_micros() as u64);
     }
+    let is_lists = matches!(work, Work::Lists(_));
     line.queue.push_back((work, Instant::now()));
+    if is_lists {
+        line.lists_queued += 1;
+        LISTS_QUEUED.store(line.lists_queued, Release);
+    }
     line.pushed += 1;
-    QUEUE_LEN.store(line.queue.len(), Release);
     PUSHED.store(line.pushed, SeqCst);
     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
     drop(line);
@@ -262,7 +268,10 @@ fn worker() {
                 line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
             }
             let Some((work, at)) = line.queue.pop_front() else { continue };
-            QUEUE_LEN.store(line.queue.len(), Release);
+            if matches!(work, Work::Lists(_)) {
+                line.lists_queued -= 1;
+                LISTS_QUEUED.store(line.lists_queued, Release);
+            }
             (work, at)
         };
         let delay = at.elapsed().as_micros() as u64;

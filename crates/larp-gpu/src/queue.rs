@@ -842,6 +842,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             crate::submitahead::push_lists(ahead, began);
             return;
         }
+        if this.is_null() {
+            crate::submitahead::drain(crate::submitahead::Drain::Other);
+        }
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on() {
@@ -862,7 +865,6 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             submit_cut(this, lists);
             return;
         }
-        crate::submitahead::drain(crate::submitahead::Drain::Other);
         let kept = hold(this, || {
             let (taken, order) = crate::list::detach(lists);
             Held::Run(taken, order, [0; 2])
@@ -1025,6 +1027,7 @@ fn wait_now(this: This, fence: This, value: u64) {
                 let mut waiting = lock(&WAITING);
                 if !waiting.contains(&(this as usize)) {
                     waiting.push(this as usize);
+                    WAITING_LEN.store(waiting.len(), Ordering::Release);
                 }
             }
             // The fence may have got there meanwhile.

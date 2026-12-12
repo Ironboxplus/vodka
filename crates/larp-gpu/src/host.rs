@@ -10760,8 +10760,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
         let mut batch = SUBMIT_BATCH.take();
-        batch.refreshes.clear();
-        batch.index.clear();
+        batch.refreshes.reuse();
+        batch.index.reuse();
         let mut prelude = SUBMIT_PRELUDE.take();
         prelude.clear();
         let mut title_tail: Option<&HostList> = None;
