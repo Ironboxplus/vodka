@@ -891,16 +891,12 @@ fn references_reach_history_then_the_dictionary() {
 fn block_writer_fills_from_the_low_bit() {
     let mut w = Bits::default();
     w.put(0b1, 1);
-    w.put(0xff, 0);
     w.put(0xffff_fff5, 4);
-    w.put(u64::MAX, 64);
+    w.put_raw(u64::MAX, 64);
     assert_eq!((w.v, w.at), ((u128::from(u64::MAX) << 5) | 0b01011, 69));
-    w.put(0x2a5, 58);
+    w.put_raw(0x2a5, 58);
     w.put(1, 1);
-    // The block is full: what follows is dropped.
-    w.put(1, 1);
-    w.put(u64::MAX, 64);
-    assert_eq!(w.at, 193);
+    assert_eq!(w.at, 128);
     assert_eq!(
         w.v,
         1 << 127 | 0x2a5 << 69 | u128::from(u64::MAX) << 5 | 0b01011

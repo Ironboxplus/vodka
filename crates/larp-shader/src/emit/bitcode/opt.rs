@@ -1390,6 +1390,18 @@ impl Module {
                     u32::MAX
                 }
             }
+            Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.legacyF32ToF16" => 0xffff,
+            Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.tertiary.i32" => {
+                if let [op_v, w_v, _, _] = args.as_slice()
+                    && self.int_k(*op_v) == Some((32, 52))
+                    && let Some((32, w)) = self.int_k(*w_v)
+                    && w < 32
+                {
+                    if w == 0 { 0 } else { (1u32 << w) - 1 }
+                } else {
+                    u32::MAX
+                }
+            }
             Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.waveGetLaneIndex" => {
                 let mw = crate::emit::lower::host_max_wave();
                 if mw > 0 && mw <= 64 {
@@ -1540,6 +1552,30 @@ impl Module {
     /// The widening conversion consumes only the low half of its operand.
     fn widened_half_source(&self, bits: V) -> Option<V> {
         let bits = self.and_mask(bits, 0xffff).unwrap_or(bits);
+        if let Some(&[op_v, w_v, off_v, val_v]) = self.call_args(bits, "dx.op.tertiary.i32")
+            && self.int_value(op_v) == Some(52)
+            && self.int_value(w_v) == Some(16)
+        {
+            if self.int_value(off_v) == Some(0) {
+                return self.widened_half_source(val_v);
+            }
+            if self.int_value(off_v) == Some(16) {
+                let high = |v| match self.op_of(v) {
+                    Some(&Op::Bin(Bin::Shl, x, n)) if self.int_value(n) == Some(16) => {
+                        self.rounded_half_source(x)
+                    }
+                    _ => None,
+                };
+                return match self.op_of(val_v) {
+                    Some(&Op::Bin(Bin::Or, a, b)) => [(a, b), (b, a)].into_iter().find_map(|(a, b)| {
+                        (self.unsigned_max(b, 32, 6) <= 0xffff)
+                            .then(|| high(a))
+                            .flatten()
+                    }),
+                    _ => high(val_v),
+                };
+            }
+        }
         if let Some(&Op::Bin(Bin::LShr, packed, shift)) = self.op_of(bits)
             && self.int_value(shift) == Some(16)
         {
