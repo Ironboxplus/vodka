@@ -1578,8 +1578,7 @@ pub(crate) fn prewarm_offline(all: bool) -> Result<u64, String> {
             );
         }
     }
-    HOLD.store(false, Ordering::Relaxed);
-    AVAILABLE.notify_all();
+    set_worker_phase(&HOLD, false);
     let blobs_not_written = super::blobs::drain_all();
     super::blobs::save_created();
     let made = FINISHED.load(Ordering::Relaxed);
