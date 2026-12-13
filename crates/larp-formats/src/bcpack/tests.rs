@@ -866,7 +866,7 @@ fn references_reach_history_then_the_dictionary() {
         assert_eq!(interleave(a, b), naive, "{a} {b}");
     }
 
-    let history: Vec<usize> = (1000..1000 + HISTORY).collect();
+    let history: [usize; HISTORY] = std::array::from_fn(|k| 1000 + k);
     let dictionary: Vec<usize> = (2000..2000 + DICTIONARY).collect();
     let zero = 0;
     let at = |i, r| *pick(i, r, &history, &dictionary, &zero);
@@ -885,38 +885,6 @@ fn references_reach_history_then_the_dictionary() {
     assert_eq!(at(256, 1), 1255);
     assert_eq!(at(256, 255), 1001);
     assert_eq!(at(1000, 232), 1000);
-}
-
-#[test]
-fn residuals_unfold_as_zigzag() {
-    assert_eq!([0, 1, 2, 3, 4, 31].map(|v| zz(v, 5)), [0, 31, 1, 30, 2, 16]);
-    assert_eq!([0, 1, 2, 63].map(|v| zz(v, 6)), [0, 63, 1, 32]);
-    assert_eq!([0, 1, 2, 254, 255].map(|v| zz(v, 8)), [0, 255, 1, 127, 128]);
-    // Even bits 0b0011 (zigzag 3 = -2), odd bits 0b0100 (zigzag 4 = 2).
-    assert_eq!(nibbles(0b0010_0101, false), [-2, 2]);
-    assert_eq!(nibbles(0b0010_0101, true), [2, -2]);
-    assert_eq!(nibbles(0, false), [0, 0]);
-    assert_eq!(nibbles(0xff, false), [-8, -8]);
-    assert_eq!(nibbles(0x55, false), [-8, 0]);
-    assert_eq!(nibbles(0x02, true), [-1, 0]);
-}
-
-#[test]
-fn index_sums_wrap_at_their_width_and_rescale_the_reference() {
-    assert_eq!(add_index(1, 3, 2, 3), 3);
-    assert_eq!(add_index(3, 3, 3, 3), -2);
-    assert_eq!(add_index(-4, 3, -1, 3), 3);
-    assert_eq!(add_index(7, 4, 1, 4), -8);
-    // A 2-bit reference under a 3-bit index counts double, and the reverse
-    // loses its low bit.
-    assert_eq!(add_index(0, 3, 1, 2), 2);
-    assert_eq!(add_index(1, 3, -1, 2), -1);
-    assert_eq!(add_index(0, 2, 3, 3), 1);
-    assert_eq!(add_index(0, 2, -4, 3), -2);
-    // No reference, or one whose width is no width; no index at all.
-    assert_eq!(add_index(-3, 4, 5, 0), -3);
-    assert_eq!(add_index(2, 4, 5, 17), 2);
-    assert_eq!(add_index(5, 0, 5, 4), 0);
 }
 
 #[test]

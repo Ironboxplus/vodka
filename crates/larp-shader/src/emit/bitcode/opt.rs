@@ -13503,23 +13503,39 @@ mod pr3145_tests {
         let packed2 = s.m.bin(b, Bin::Or, a_hi, lo);
         let un_a = s.m.bin(b, Bin::LShr, packed2, k16);
 
-        let s0 = s.m.store(b, ptr_out, un_lo);
-        let s1 = s.m.store(b, ptr_out, un_hi);
-        let s2 = s.m.store(b, ptr_out, un_a);
+        s.m.store(b, ptr_out, un_lo);
+        s.m.store(b, ptr_out, un_hi);
+        s.m.store(b, ptr_out, un_a);
         s.m.terminate(b, Term::Ret);
 
         s.m.optimise(DEAD | FOLD | REUSE);
 
-        assert!(matches!(s.m.op_of(s0), Some(Op::Store(_, v)) if *v == lo));
-        assert!(matches!(s.m.op_of(s1), Some(Op::Store(_, v)) if *v == hi));
+        let stored: Vec<V> = s.m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&id| match s.m.insts[id as usize].op {
+                Op::Store(_, v) => Some(v),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stored.len(), 3);
+        assert_eq!(stored[0], lo);
+        assert_eq!(stored[1], hi);
         assert!(matches!(
-            s.m.op_of(s2),
-            Some(Op::Store(_, v)) if matches!(s.m.op_of(*v), Some(Op::Bin(Bin::LShr, x, sh)) if *x == a_raw && *sh == k16)
+            s.m.op_of(stored[2]),
+            Some(Op::Bin(Bin::LShr, x, sh)) if *x == a_raw && *sh == k16
         ));
     }
 
     #[test]
     fn dedup_barriers_drops_rar_sandwich_only_and_preserves_war_and_tail() {
+        let count_calls = |m: &Module, blk: usize, name: &str| {
+            m.blocks[blk]
+                .body
+                .iter()
+                .filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == name))
+                .count()
+        };
         let mut s = crate::emit::shader::Shader::new(false);
         let b = s.entry;
         let lds = s.m.global("lds", s.t.i32, 3);
@@ -13541,12 +13557,22 @@ mod pr3145_tests {
 
         s.m.optimise(DEAD);
 
-        let barriers = calls(&s.m, b, "dx.op.barrier");
-        assert_eq!(barriers.len(), 3, "only the RAR-sandwiched middle barrier should be dropped");
+        assert_eq!(
+            count_calls(&s.m, b, "dx.op.barrier"),
+            3,
+            "only the RAR-sandwiched middle barrier should be dropped"
+        );
     }
 
     #[test]
     fn fold_quad_derivatives_propagates_uniform_branches_only() {
+        let count_calls = |m: &Module, blk: usize, name: &str| {
+            m.blocks[blk]
+                .body
+                .iter()
+                .filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == name))
+                .count()
+        };
         let mut s = crate::emit::shader::Shader::new(true);
         let b0 = s.entry;
         let b_unif = s.m.new_block();
@@ -13591,7 +13617,7 @@ mod pr3145_tests {
         s.m.terminate(b_end, Term::Ret);
         s.m.optimise(FOLD | DEAD | IDIOMS);
 
-        assert_eq!(calls(&s.m, b_unif, "dx.op.quadReadLaneAt.f32").len(), 1);
-        assert!(calls(&s.m, b_div, "dx.op.quadReadLaneAt.f32").is_empty());
+        assert_eq!(count_calls(&s.m, b_unif, "dx.op.quadReadLaneAt.f32"), 1);
+        assert_eq!(count_calls(&s.m, b_div, "dx.op.quadReadLaneAt.f32"), 0);
     }
 }
