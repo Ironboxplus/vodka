@@ -681,11 +681,13 @@ pub(crate) struct Read {
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
-    /// Scoped UAV texture barriers emitted for colour/plane depth twins in place
-    /// of a full-GPU global barrier.
-    twin_barriers: Vec<Texture>,
-    /// Twins referenced by [`Self::twin_barriers`] so the command list keeps
-    /// them alive through submission.
+    /// Legacy-state depth-twin textures requiring scoped legacy UAV barriers
+    /// (`list.list.ResourceBarrier`) in place of a full-GPU global barrier.
+    /// Twins keep legacy `UNORDERED_ACCESS` state and must never be passed to
+    /// `ID3D12GraphicsCommandList7::Barrier(...)`.
+    twin_uavs: Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    /// Twins referenced by [`Self::twin_uavs`] so the command list keeps them
+    /// alive through submission.
     twin_holds: Vec<std::sync::Arc<crate::resource::Twin>>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
@@ -717,7 +719,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.copies.clear();
     read.says.clear();
     read.twins.clear();
-    read.twin_barriers.clear();
+    read.twin_uavs.clear();
     read.twin_holds.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
@@ -1088,34 +1090,25 @@ impl Read {
         if let Some(twin) = twin {
             let [from, to] = r.layout;
             let (emit_twin_sync, copy) = twin_barrier_actions(from, to, r.flags);
-            if emit_twin_sync && r.sync[0] != SYNC_NONE && r.sync[1] != SYNC_NONE {
-                // Scope the twin's UAV synchronization directly to `twin.colour`
-                // (and `twin.plane`, if any) in `LAYOUT_UNORDERED_ACCESS` rather
-                // than emitting a full-GPU global barrier.
-                let sanitize_uav_sync = |sync: u32| {
-                    let masked = sync & !(SYNC_DEPTH_STENCIL | SYNC_RENDER_TARGET | SYNC_INDEX_INPUT);
-                    if masked == 0 { SYNC_ALL_SHADING } else { masked }
+            // Emit scoped legacy UAV barriers on the twin's textures (which keep
+            // legacy UNORDERED_ACCESS state — never pass them to Enhanced
+            // `list7.Barrier(...)`). Skip split-begin (`sync[1] & SYNC_SPLIT != 0`)
+            // so a split barrier only orders once at its end half.
+            if emit_twin_sync
+                && r.sync[0] != SYNC_NONE
+                && r.sync[1] != SYNC_NONE
+                && (r.sync[1] & SYNC_SPLIT) == 0
+            {
+                let push_unique = |out: &mut Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+                                   res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource| {
+                    let raw = res.as_raw();
+                    if out.iter().all(|existing| existing.as_raw() != raw) {
+                        out.push(res.clone());
+                    }
                 };
-                let sync = [sanitize_uav_sync(r.sync[0]), sanitize_uav_sync(r.sync[1])];
-                let access = [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS];
-                let layout = [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS];
-                self.twin_barriers.push(Texture {
-                    sync,
-                    access,
-                    layout,
-                    resource: twin.colour.texture.as_raw(),
-                    sub: WHOLE,
-                    flags: 0,
-                });
+                push_unique(&mut self.twin_uavs, &twin.colour.texture);
                 if let Some(plane) = &twin.plane {
-                    self.twin_barriers.push(Texture {
-                        sync,
-                        access,
-                        layout,
-                        resource: plane.texture.as_raw(),
-                        sub: WHOLE,
-                        flags: 0,
-                    });
+                    push_unique(&mut self.twin_uavs, &plane.texture);
                 }
                 self.twin_holds.push(twin.clone());
             }
@@ -1612,7 +1605,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             for (idx, t) in read.textures.iter().enumerate() {
                 if t.resource == depth_raw {
                     match_count += 1;
-                    if t.sub == WHOLE && t.layout[0] == LAYOUT_COMMON {
+                    if t.sub == WHOLE
+                        && t.layout[0] == LAYOUT_COMMON
+                        && (t.sync[0] & SYNC_SPLIT) == 0
+                        && (t.sync[1] & SYNC_SPLIT) == 0
+                        && !t.discards_contents()
+                    {
                         match_idx = Some(idx);
                     }
                 }
@@ -1630,9 +1628,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for twin in &read.twin_holds {
             list.holds_twin(twin);
         }
-        let has_twins = !read.twins.is_empty() || !read.twin_holds.is_empty();
-        if !read.twin_barriers.is_empty() {
-            read.textures.extend(read.twin_barriers.drain(..));
+        let has_twins = !read.twins.is_empty() || !read.twin_uavs.is_empty();
+        if !read.twin_uavs.is_empty() {
+            let uavs: Vec<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER> =
+                read.twin_uavs.iter().map(crate::host::uav_barrier_for).collect();
+            list.note_gpu_barrier_work();
+            list.bump_indirect_epoch();
+            // SAFETY: open list; `read.twin_uavs` and `list.holds_twin` keep resources live.
+            unsafe { list.list.ResourceBarrier(&uavs) };
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
@@ -1647,11 +1650,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
-        for texture in &read.textures {
-            if texture.discards_contents() {
-                list.invalidate_twin_if(texture.resource as usize);
-            }
-        }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
@@ -1659,7 +1657,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
-        read.twin_barriers.clear();
+        read.twin_uavs.clear();
         read.twin_holds.clear();
         read.orders_indirect
     })

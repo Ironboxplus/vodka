@@ -11559,6 +11559,10 @@ impl Host {
             }
             Some(waits)
         });
+        // Single-queue coalescing: capture once before both loops so `ends` and
+        // `marks` indexing stay in lockstep even if `sends_signal` advances the
+        // other queue between them.
+        let split_writes = late && submitted[crate::queues::other(queue)] != 0;
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -11599,10 +11603,7 @@ impl Host {
                 list.layouts_submitted();
                 queue_barriers(&mut prelude, batches);
             }
-            // Single-queue coalescing: only split into separate `ExecuteCommandLists`
-            // groups at bottom-of-pipe writes when the other host queue is active.
-            let other_used = submitted[crate::queues::other(queue)] != 0;
-            let write_mark = late && other_used && list.ends_at_write();
+            let write_mark = split_writes && list.ends_at_write();
             #[cfg(feature = "diagnostics")]
             let separate = firsts.is_some();
             #[cfg(not(feature = "diagnostics"))]
@@ -11928,7 +11929,7 @@ impl Host {
                 // Each write counts from the signal behind its list's group.
                 let mark = marks.get(group).copied().unwrap_or(fence);
                 writes.extend(deferred.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
-                group += usize::from(submitted[crate::queues::other(queue)] != 0 && deferred.ends_at_write);
+                group += usize::from(split_writes && deferred.ends_at_write);
             }
             let prep_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
             SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
@@ -13199,30 +13200,14 @@ impl HostList {
     ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        let colour_asked = twin.colour_asked();
-        let plane_asked = twin.plane.is_some() && twin.plane_asked();
-        if !colour_asked && !plane_asked {
+        if !self.twin_copy(depth, twin, sub, false) {
             return false;
         }
-        if colour_asked {
-            if !self.twin_copy(depth, twin, sub, false) {
-                return false;
-            }
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-        } else if twin.through.is_some() && sub != crate::barriers::WHOLE {
-            return false;
-        }
-        let Some(plane) = twin.plane.as_ref().filter(|_| plane_asked) else {
+        #[cfg(feature = "diagnostics")]
+        crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
+        let Some(plane) = &twin.plane else {
             return false;
         };
-        if !colour_asked {
-            self.note_gpu_work();
-            self.holds_twin(twin);
-            self.mark_dirty(DIRTY_NAMED);
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
-        }
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);

@@ -270,10 +270,11 @@ pub(crate) fn content_hash16(shader: &HostShader) -> [u8; 16] {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(
+    translation_with_tier(
         container,
         "shader.dxil",
         crate::pipeline::incremental::VARIANT_NORMAL,
+        None,
         translate,
     )
 }
@@ -283,18 +284,62 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(
+    translation_with_tier(
         container,
         "shader-quad-mask.dxil",
         crate::pipeline::incremental::VARIANT_QUAD_MASKED,
+        None,
         translate,
     )
 }
 
-fn translation(
+/// Reloads translated DXIL matching `expected_hash` (if non-zero), falling back
+/// to the cold-tier cache key when a shader was promoted cold->hot after its
+/// `Translated.host` metadata was frozen and its DXIL shed.
+pub(crate) fn reload_matching(
+    container: &[u8],
+    quad: bool,
+    expected_hash: [u8; 16],
+) -> Option<std::sync::Arc<[u8]>> {
+    let (id, variant) = if quad {
+        ("shader-quad-mask.dxil", crate::pipeline::incremental::VARIANT_QUAD_MASKED)
+    } else {
+        ("shader.dxil", crate::pipeline::incremental::VARIANT_NORMAL)
+    };
+    let do_translate = |c: &[u8]| {
+        if quad {
+            larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string())
+        } else {
+            larp_shader::emit::translate(c).map_err(|e| e.to_string())
+        }
+    };
+    match translation_with_tier(container, id, variant, None, do_translate) {
+        Ok(host) if expected_hash == [0u8; 16] || content_hash16(&host) == expected_hash => {
+            Some(std::sync::Arc::from(host.dxil))
+        }
+        Ok(_) => match translation_with_tier(container, id, variant, Some(false), do_translate) {
+            Ok(cold) if content_hash16(&cold) == expected_hash => Some(std::sync::Arc::from(cold.dxil)),
+            Ok(_) => {
+                tracing::warn!(quad, "shader: shed DXIL reload hash mismatch across hot and cold tiers");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, quad, "shader: shed cold-tier DXIL could not be reloaded");
+                None
+            }
+        },
+        Err(e) => {
+            tracing::warn!(error = %e, quad, "shader: shed DXIL could not be reloaded from shader cache");
+            None
+        }
+    }
+}
+
+fn translation_with_tier(
     container: &[u8],
     id: &'static str,
     variant: u8,
+    force_hot: Option<bool>,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     // The screen effects left out of this program ([`postfx_strips`]): set around the
@@ -303,20 +348,36 @@ fn translation(
     // of earlier runs' pipelines, a title thread) translates with them; and part of the key
     // of this program's entry alone ([`postfx_key`]).
     let strips = postfx_strips(container);
-    let translate = |c: &[u8]| {
-        let hot_float = (!larp_shader::emit::host_float_explicitly_set()
-            && larp_shader::emit::host_nvidia()
-            && crate::pipeline::incremental::enabled()
-            && crate::pipeline::incremental::is_shader_hot(c))
-            .then_some(0b111u32);
-        larp_shader::emit::with_host_float_override(hot_float, || {
-            larp_shader::emit::with_postfx_strips(strips, || translate(c))
-        })
-    };
     let out = match CACHE.get() {
         Some(cache) => {
-            let effective_build =
-                crate::pipeline::incremental::resolve_shader_build_key(container, variant, build);
+            // Atomically resolve build key + hot tier from a single `hot_shaders`
+            // snapshot (eliminating TOCTOU between key lookup and translation) and
+            // mix `hot_float` into the cache key so `LARP_HOST_FLOAT=0`, unset,
+            // and cold entries can never collide on disk.
+            let (mut effective_build, is_hot) =
+                crate::pipeline::incremental::resolve_shader_build_key_with_tier(
+                    container,
+                    variant,
+                    force_hot,
+                    build,
+                );
+            let hot_float = (!larp_shader::emit::host_float_explicitly_set()
+                && larp_shader::emit::host_nvidia()
+                && crate::pipeline::incremental::enabled()
+                && is_hot)
+                .then_some(0b111u32);
+            if let Some(bits) = hot_float {
+                let mut h = blake3::Hasher::new();
+                h.update(b"VODKA-HOT-FLOAT-V1");
+                h.update(&effective_build);
+                h.update(&bits.to_le_bytes());
+                effective_build = *h.finalize().as_bytes();
+            }
+            let translate = |c: &[u8]| {
+                larp_shader::emit::with_host_float_override(hot_float, || {
+                    larp_shader::emit::with_postfx_strips(strips, || translate(c))
+                })
+            };
             cached(
                 cache,
                 id,
@@ -328,7 +389,22 @@ fn translation(
                 translate,
             )
         }
-        None => translate(container),
+        None => {
+            let (_, is_hot) = crate::pipeline::incremental::resolve_shader_build_key_with_tier(
+                container,
+                variant,
+                force_hot,
+                build,
+            );
+            let hot_float = (!larp_shader::emit::host_float_explicitly_set()
+                && larp_shader::emit::host_nvidia()
+                && crate::pipeline::incremental::enabled()
+                && is_hot)
+                .then_some(0b111u32);
+            larp_shader::emit::with_host_float_override(hot_float, || {
+                larp_shader::emit::with_postfx_strips(strips, || translate(container))
+            })
+        }
     };
     if strips.any() {
         stripped(container, id, strips, &out);

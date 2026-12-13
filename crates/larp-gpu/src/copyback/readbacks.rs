@@ -533,6 +533,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
         return;
     }
+    use windows::core::Interface;
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).

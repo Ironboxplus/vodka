@@ -796,6 +796,12 @@ struct Runtime {
     rules_sources_changed: bool,
     current_rules_fp: [u8; 8],
     hot_shaders: RwLock<HashSet<u64>>,
+    /// Hot shaders marked during the live session (`mark_hot_shaders`), preserved
+    /// across `reconcile_hot_shaders` so live draws are never wiped by `listed()`.
+    runtime_hot: RwLock<HashSet<u64>>,
+    /// Memoized `rules_hash8` by 64-bit container hash so `listed()` avoids
+    /// repeatedly zlib-decompressing shared cold shaders when rules sources change.
+    rules_cache: RwLock<HashMap<u64, [u8; 8]>>,
     dirty_replacements: HashSet<(u64, u8)>,
     current_replacements: HashMap<(u64, u8), [u8; 16]>,
     replacements_committed: AtomicBool,
@@ -871,10 +877,14 @@ pub(crate) fn set_promote_all(all: bool) {
 /// Replaces the persisted `hot_shaders` set with the exact set of genuinely
 /// hot shaders identified by `listed()` (`drawn-pipelines.txt` + compute + quad
 /// variants), cleaning up any cold shaders previously marked during `--all`.
-pub(crate) fn reconcile_hot_shaders(exact_hot: HashSet<u64>) {
+pub(crate) fn reconcile_hot_shaders(mut exact_hot: HashSet<u64>) {
     let Some(rt) = STATE.get() else { return };
     if exact_hot.is_empty() {
         return;
+    }
+    {
+        let live = rt.runtime_hot.read().unwrap_or_else(|e| e.into_inner());
+        exact_hot.extend(live.iter().copied());
     }
     {
         let mut hot = rt.hot_shaders.write().unwrap_or_else(|e| e.into_inner());
@@ -895,9 +905,10 @@ pub(crate) fn mark_hot_shaders(shaders: &[Arc<super::Shader>]) {
     let mut to_add = Vec::new();
     {
         let hot = rt.hot_shaders.read().unwrap_or_else(|e| e.into_inner());
+        let live = rt.runtime_hot.read().unwrap_or_else(|e| e.into_inner());
         for s in shaders {
             if let Some(h) = parse_hash16(&s.hash)
-                && !hot.contains(&h)
+                && (!hot.contains(&h) || !live.contains(&h))
             {
                 to_add.push(h);
             }
@@ -905,6 +916,12 @@ pub(crate) fn mark_hot_shaders(shaders: &[Arc<super::Shader>]) {
     }
     if to_add.is_empty() {
         return;
+    }
+    {
+        let mut live = rt.runtime_hot.write().unwrap_or_else(|e| e.into_inner());
+        for &h in &to_add {
+            live.insert(h);
+        }
     }
     {
         let mut hot = rt.hot_shaders.write().unwrap_or_else(|e| e.into_inner());
@@ -933,13 +950,19 @@ fn is_shader_hot_in(rt: &Runtime, shader_hash: u64) -> bool {
             .contains(&shader_hash)
 }
 
-/// Whether `container` is currently in the hot promotion tier (`drawn-pipelines.txt`,
-/// compute, quad, or `--all`), used to route NVIDIA `HOST_FLOAT=0b111` exclusively
-/// to hot translations without mutating the global cold-cache env identity.
-pub(crate) fn is_shader_hot(container: &[u8]) -> bool {
-    STATE
-        .get()
-        .is_some_and(|rt| is_shader_hot_in(rt, container_hash64(container)))
+fn rules_hash8_cached(rt: &Runtime, shader_hash: u64, container: &[u8]) -> [u8; 8] {
+    if container.is_empty() {
+        return [0u8; 8];
+    }
+    if let Some(&cached) = rt.rules_cache.read().unwrap_or_else(|e| e.into_inner()).get(&shader_hash) {
+        return cached;
+    }
+    let h = rules_hash8(container);
+    rt.rules_cache
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(shader_hash, h);
+    h
 }
 
 /// Initializes the incremental dependency index beside `warm-manifest-v1.bin`.
@@ -1023,6 +1046,8 @@ pub(crate) fn load(entries_dir: &Path, strict_baseline: [u8; 32], current_env_id
         rules_sources_changed: rules_changed,
         current_rules_fp,
         hot_shaders: RwLock::new(hot_shaders),
+        runtime_hot: RwLock::new(HashSet::new()),
+        rules_cache: RwLock::new(HashMap::new()),
         dirty_replacements,
         current_replacements,
         replacements_committed: AtomicBool::new(bootstrapped),
@@ -1031,13 +1056,16 @@ pub(crate) fn load(entries_dir: &Path, strict_baseline: [u8; 32], current_env_id
     STATE.get().is_some_and(|rt| rt.env_matches_disk)
 }
 
-pub(crate) fn resolve_shader_build_key(
+/// Resolves the incremental shader cache build key and whether `container` is
+/// in the hot tier atomically from a single `hot_shaders` read.
+pub(crate) fn resolve_shader_build_key_with_tier(
     container: &[u8],
     variant: u8,
+    force_hot: Option<bool>,
     strict_build: impl FnOnce() -> &'static [u8; 32],
-) -> [u8; 32] {
+) -> ([u8; 32], bool) {
     if !enabled() {
-        return *strict_build();
+        return (*strict_build(), false);
     }
     if STATE.get().is_none() && crate::host::host_if_initialized().is_some() {
         ensure_loaded();
@@ -1054,7 +1082,7 @@ pub(crate) fn resolve_shader_build_key(
     let (used_features, target_rev, is_hot) = match STATE.get() {
         Some(rt) => {
             let rev = rt.targets.rev_for(shader_hash, stage_bit);
-            let is_hot = is_shader_hot_in(rt, shader_hash);
+            let is_hot = force_hot.unwrap_or_else(|| is_shader_hot_in(rt, shader_hash));
             let saved_features = rt
                 .index
                 .lock()
@@ -1073,13 +1101,13 @@ pub(crate) fn resolve_shader_build_key(
         None => (
             classify_container_static(container, variant == VARIANT_QUAD_MASKED) | stage_bit | quad_bit,
             0,
-            false,
+            force_hot.unwrap_or(false),
         ),
     };
 
     let pass_digest = effective_pass_digest(used_features, is_hot);
     if pass_digest == 0 && target_rev == 0 {
-        return baseline;
+        return (baseline, is_hot);
     }
 
     let mut h = blake3::Hasher::new();
@@ -1087,7 +1115,7 @@ pub(crate) fn resolve_shader_build_key(
     h.update(&baseline);
     h.update(&pass_digest.to_le_bytes());
     h.update(&target_rev.to_le_bytes());
-    *h.finalize().as_bytes()
+    (*h.finalize().as_bytes(), is_hot)
 }
 
 pub(crate) fn note_shader_translated(
@@ -1106,7 +1134,7 @@ pub(crate) fn note_shader_translated(
     let global_pass_digest = feature_version_digest(used_features, &PASS_VERSION);
     let target_rev = rt.targets.rev_for(shader_hash, stage_bit);
     let output_hash = crate::shader_cache::content_hash16(host);
-    let rules_hash = rules_hash8(container);
+    let rules_hash = rules_hash8_cached(rt, shader_hash, container);
     let tier = u8::from(is_hot);
 
     let mut guard = rt.index.lock().unwrap_or_else(|e| e.into_inner());
@@ -1300,7 +1328,7 @@ pub(crate) fn is_pipeline_dirty(
         }
         let mut computed_rules: Option<[u8; 8]> = None;
         if rt.rules_sources_changed && !s.container.is_empty() {
-            let now_rules = rules_hash8(&s.container);
+            let now_rules = rules_hash8_cached(rt, h, &s.container);
             computed_rules = Some(now_rules);
             let prev_rules = saved_entry.map_or([0u8; 8], |e| e.rules_hash);
             if prev_rules == [0u8; 8] {
@@ -1334,7 +1362,7 @@ pub(crate) fn is_pipeline_dirty(
                     };
                     let merged = other.map_or(0, |e| e.used_features) | static_f | sb | quad_bit;
                     if !s.container.is_empty() {
-                        let rhash = computed_rules.unwrap_or_else(|| rules_hash8(&s.container));
+                        let rhash = computed_rules.unwrap_or_else(|| rules_hash8_cached(rt, h, &s.container));
                         pending_static_updates.push(((h, primary_variant), merged, rhash));
                     }
                     merged

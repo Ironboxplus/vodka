@@ -846,16 +846,27 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // Guarantee `ud[0].x` is explicitly zero-bound for graphics replacements
     // using `#2811 USER_ZERO` dynamic row offsets (never changes `user_data_dwords()`
     // when the shader already binds `ud[2]+`).
-    if stage != "compute"
-        && host.user_data_dwords() > 0
-        && !host.user_data.iter().any(|u| u.index == 0)
-    {
-        host.user_data.push(UserData {
-            index: 0,
-            slot: 0,
-            root: RootType::Other(larp_shader::emit::USER_ZERO),
-            dword: 0,
-        });
+    if stage != "compute" && host.user_data_dwords() > 0 {
+        match host.user_data.iter().find(|u| u.index == 0) {
+            None => {
+                host.user_data.push(UserData {
+                    index: 0,
+                    slot: 0,
+                    root: RootType::Other(larp_shader::emit::USER_ZERO),
+                    dword: 0,
+                });
+                host.user_data.sort_by_key(|u| u.index);
+            }
+            Some(existing) if existing.root != RootType::Other(larp_shader::emit::USER_ZERO) => {
+                tracing::warn!(
+                    hash,
+                    stage,
+                    root = ?existing.root,
+                    "shader replacement: user_data index 0 occupied by non-USER_ZERO entry"
+                );
+            }
+            Some(_) => {}
+        }
     }
     host.dxil = file.bytes.clone();
     // The replacement's own code says how it reads its views: no place is

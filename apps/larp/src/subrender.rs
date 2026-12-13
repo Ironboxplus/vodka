@@ -746,10 +746,13 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// workers leaves hardware async compute enabled and avoids SMT oversubscription).
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        let defer_off = matches!(
-            std::env::var("LARP_DEFER_LISTS").ok().as_deref().map(str::trim),
-            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
-        );
+        let defer_off = std::env::var("LARP_DEFER_LISTS").ok().is_some_and(|v| {
+            let v = v.trim();
+            v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no")
+        });
         let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
         if !defer_off && cpus <= 16 {
             tracing::info!(

@@ -438,7 +438,7 @@ impl Pending {
             || self.hot_tier.load(Ordering::Relaxed)
             || self.base.is_some()
             || self.asked.load(Ordering::Relaxed) != u64::MAX;
-        if is_hot_tier && !offline {
+        if is_hot_tier && (!offline || !OFFLINE_PREWARM_ALL.load(Ordering::Relaxed)) {
             super::incremental::mark_hot_shaders(&self.shaders);
         }
         let warming = (!is_compute || offline) && !keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX;
@@ -1674,6 +1674,9 @@ fn listed() {
                 || genuinely_hot
                 || drawn_set.is_none();
             if should_queue {
+                if genuinely_hot {
+                    super::incremental::mark_hot_shaders(&p.shaders);
+                }
                 queue(&p);
                 queued += 1;
             } else {
@@ -1710,6 +1713,7 @@ fn listed() {
                             genuine_hot_shaders.insert(h);
                         }
                     }
+                    super::incremental::mark_hot_shaders(&q.shaders);
                 }
                 queue(&q);
                 variants += 1;
@@ -2779,7 +2783,6 @@ fn workers() -> bool {
             WORKERS.fetch_add(1, Ordering::Relaxed);
             let spawned = super::worker_builder()
                 .name(format!("larp-pipelines-{i}"))
-                .stack_size(super::worker_stack_size())
                 .spawn(move || {
                     crate::host::disable_thread_power_throttling();
                     // Its blobs wait for room in the writers' queue; a

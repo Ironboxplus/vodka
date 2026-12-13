@@ -857,8 +857,11 @@ impl Module {
                     let (_, prev_mode, _) = bars[prev_idx];
                     let (mid_pos, mid_mode, write_before_mid) = bars[mid];
                     let (_, next_mode, write_after_mid) = bars[mid + 1];
+                    // Only drop threadgroup-scoped barriers (`mode & 2 == 0`):
+                    // never drop `UAVFenceGlobal` (`mode & 2`) across global UAV reads.
                     if !write_before_mid
                         && !write_after_mid
+                        && (mid_mode & 2) == 0
                         && (prev_mode & mid_mode) == mid_mode
                         && (next_mode & mid_mode) == mid_mode
                     {
@@ -1803,7 +1806,7 @@ impl Module {
         if self.whole_quad.is_empty() || self.blocks.len() <= 1 {
             return;
         }
-        let tree = self.dominators();
+        let tree = self.dominator_tree();
         let ff = self.fixed_funcs();
         let mut uniform = vec![false; self.insts.len()];
         for &b in &tree.order {
@@ -1825,9 +1828,9 @@ impl Module {
                 return false;
             }
             match self.blocks[pred_b].term {
-                Term::Br(_) => true,
-                Term::Cond(c, _, _) => self.uniform_value(c, &uniform),
-                Term::Ret | Term::Unreachable => false,
+                Some(Term::Br(_)) => true,
+                Some(Term::CondBr(c, _, _)) => self.uniform_value(c, &uniform),
+                Some(Term::Ret) | None => false,
             }
         };
         let mut changed = true;
@@ -1853,8 +1856,11 @@ impl Module {
             }
             let mut reads = HashSet::new();
             let mut floats = HashMap::new();
+            let mut saw_discard = false;
             for i in std::mem::take(&mut self.blocks[block].body) {
-                if let Some((x, opcode, lane)) = self.quad_difference(i, &reads) {
+                if !saw_discard
+                    && let Some((x, opcode, lane)) = self.quad_difference(i, &reads)
+                {
                     let (float, i32t) = (self.float(), self.int(32));
                     let input = *floats.entry(x).or_insert_with(|| {
                         if self.type_of(x) == float {
@@ -1884,10 +1890,13 @@ impl Module {
                     self.insts[i as usize].op = Op::Call(f, vec![code, fine, lane]);
                 } else if let Op::Call(f, _) = self.insts[i as usize].op {
                     match self.funcs[f as usize].name.as_str() {
-                        "dx.op.quadReadLaneAt.i32" | "dx.op.quadReadLaneAt.f32" => {
+                        "dx.op.quadReadLaneAt.i32" | "dx.op.quadReadLaneAt.f32" if !saw_discard => {
                             reads.insert(V::Inst(i));
                         }
-                        "dx.op.discard" => reads.clear(),
+                        "dx.op.discard" => {
+                            saw_discard = true;
+                            reads.clear();
+                        }
                         _ => {}
                     }
                 }
@@ -13555,7 +13564,7 @@ mod pr3145_tests {
         let dcond = s.m.cmp(b0, pred::NE, x_in, row0);
 
         s.m.mark_whole_quad(b0);
-        s.m.terminate(b0, Term::Cond(ucond, b_unif, b_end));
+        s.m.terminate(b0, Term::CondBr(ucond, b_unif, b_end));
 
         // b_unif: reached via uniform branch -> safe to fold DerivFineX!
         let k0 = s.m.i32(0);
@@ -13566,7 +13575,7 @@ mod pr3145_tests {
         let f0u = s.m.cast(b_unif, Cast::Bitcast, q0u, s.t.f32);
         let diff_u = s.m.bin(b_unif, Bin::Sub, f1u, f0u);
         s.m.store(b_unif, p, diff_u);
-        s.m.terminate(b_unif, Term::Cond(dcond, b_div, b_end));
+        s.m.terminate(b_unif, Term::CondBr(dcond, b_div, b_end));
 
         // b_div: reached via lane-divergent branch -> MUST NOT fold!
         let q1d = s.op(b_div, "quadReadLaneAt.i32", Attr::NoUnwind, s.t.i32, 122, &[x_in, k1]);

@@ -115,20 +115,15 @@ fn shed_dxil_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| shed_dxil_enabled_from(std::env::var("LARP_SHED_DXIL").ok().as_deref()))
 }
+/// Reloads translated DXIL from the on-disk shader cache for `container`,
+/// matching `expected_hash` (trying the cold-tier cache key as fallback if the
+/// shader was promoted cold->hot after its `Translated.host` was frozen).
+fn reload_dxil_checked(container: &[u8], quad: bool, expected_hash: [u8; 16]) -> Option<Arc<[u8]>> {
+    crate::shader_cache::reload_matching(container, quad, expected_hash)
+}
 /// Reloads translated DXIL from the on-disk shader cache for `container`.
 fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
-    let reloaded = if quad {
-        crate::shader_cache::host_shader_quad_masked(container)
-    } else {
-        crate::shader_cache::host_shader(container)
-    };
-    match reloaded {
-        Ok(host) => Some(Arc::from(host.dxil)),
-        Err(e) => {
-            tracing::warn!(error = %e, quad, "shader: shed DXIL could not be reloaded from shader cache");
-            None
-        }
-    }
+    reload_dxil_checked(container, quad, [0u8; 16])
 }
 /// Drops translated DXIL bytecodes from non-replaced shaders once warmup has
 /// finished, keeping `Shader::container` and binding metadata resident. Late
@@ -254,7 +249,14 @@ impl Shader {
 
     /// Host DXIL for pipeline creation: held buffer, or reloaded from the shader cache once shed (without re-pinning). `fallback` mirrors `host::translation`'s unreplaced fallback selection.
     pub(crate) fn dxil_bytes(&self, quad: bool, fallback: bool) -> Option<Arc<[u8]>> {
-        self.dxil_bytes_with(quad, fallback, &reload_dxil)
+        let expected = if quad {
+            self.quad_translated().map_or([0u8; 16], |t| t.content_hash)
+        } else if fallback && self.translated().is_some_and(|t| t.replaced) {
+            self.unreplaced_translated().map_or([0u8; 16], |t| t.content_hash)
+        } else {
+            self.translated().map_or([0u8; 16], |t| t.content_hash)
+        };
+        self.dxil_bytes_with(quad, fallback, &|c, q| reload_dxil_checked(c, q, expected))
     }
     fn dxil_bytes_with(&self, quad: bool, fallback: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
         let t = if quad { self.quad_translated()? } else if fallback && self.translated().is_some_and(|t| t.replaced) { self.unreplaced_translated()? } else { self.translated()? };
@@ -1342,25 +1344,6 @@ fn worker_stack_override_preserves_zero_and_caps_large_requests() {
     }
 }
 
-/// The stack of a thread of ours that translates shaders and makes
-/// pipelines: the deferred lists' translators (`crate::list`), which make
-/// a pipeline a draw waits for themselves (`make::make_here`), the
-/// pipeline workers, and an offline translation's. A translator overflowed
-/// Rust's default 2 MiB while pipelines were being made (#481: "thread
-/// 'larp-list-5' has overflowed its stack"). 8 MiB, or
-/// `LARP_WORKER_STACK_MB` (2 to 64), read once. Only reserved: the pages
-/// a thread touches are committed.
-pub fn worker_stack_size() -> usize {
-    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *SIZE.get_or_init(|| worker_stack_from(std::env::var("LARP_WORKER_STACK_MB").ok().as_deref()))
-}
-
-/// [`worker_stack_size`] for `LARP_WORKER_STACK_MB` set to `mb`.
-fn worker_stack_from(mb: Option<&str>) -> usize {
-    let mb = mb.and_then(|v| v.trim().parse::<usize>().ok()).map_or(8, |v| v.clamp(2, 64));
-    mb << 20
-}
-
 /// Before the host device is made (`blobs::prepare_host`).
 pub(crate) fn prepare_host() {
     blobs::prepare_host();
@@ -1534,25 +1517,5 @@ mod shed_tests {
         assert_eq!(u.shed_dxil_if_safe_with(false, true, &reload), None);
         assert!(u.translated().unwrap().dxil.lock().unwrap().is_some());
         rebalance(u.translated().unwrap());
-    }
-}
-
-#[cfg(test)]
-mod stack_tests {
-    use super::worker_stack_from;
-
-    #[test]
-    fn worker_stack_defaults_to_8_mib_and_clamps_the_variable() {
-        const MIB: usize = 1 << 20;
-        assert_eq!(worker_stack_from(None), 8 * MIB);
-        assert_eq!(worker_stack_from(Some("")), 8 * MIB);
-        assert_eq!(worker_stack_from(Some("big")), 8 * MIB);
-        assert_eq!(worker_stack_from(Some("-4")), 8 * MIB);
-        assert_eq!(worker_stack_from(Some("16")), 16 * MIB);
-        assert_eq!(worker_stack_from(Some(" 32 ")), 32 * MIB);
-        assert_eq!(worker_stack_from(Some("0")), 2 * MIB);
-        assert_eq!(worker_stack_from(Some("1")), 2 * MIB);
-        assert_eq!(worker_stack_from(Some("64")), 64 * MIB);
-        assert_eq!(worker_stack_from(Some("4096")), 64 * MIB);
     }
 }

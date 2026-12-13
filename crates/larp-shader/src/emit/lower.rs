@@ -7692,12 +7692,11 @@ impl<'a> Lower<'a> {
             if self.s.pixel
                 && self.block[self.cur_ir] == Some(c)
                 && super::shader_opt() & super::bitcode::opt::IDIOMS != 0
-                && (self.cur_ir == 0
-                    || self
-                        .quad_whole
-                        .get_or_insert_with(|| quad_blocks(self.x.st))
-                        .as_ref()
-                        .is_some_and(|blocks| blocks[self.cur_ir]))
+                && self
+                    .quad_whole
+                    .get_or_insert_with(|| quad_blocks(self.x.st))
+                    .as_ref()
+                    .is_some_and(|blocks| blocks[self.cur_ir])
             {
                 self.s.m.mark_whole_quad(c);
             }

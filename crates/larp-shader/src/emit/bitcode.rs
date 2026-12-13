@@ -531,10 +531,15 @@ impl Module {
                     {
                         self.may_be_non_finite(*b, depth - 1)
                     }
-                    Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, b) if depth > 0 => {
+                    Op::Bin(bin @ (Bin::And | Bin::Or | Bin::Xor), a, b) if depth > 0 => {
                         match (*a, *b) {
-                            (V::Const(_), x) | (x, V::Const(_)) => {
-                                self.may_be_non_finite(x, depth - 1)
+                            (V::Const(c), x) | (x, V::Const(c)) => {
+                                let sets_exp = matches!(bin, Bin::Or | Bin::Xor)
+                                    && matches!(
+                                        self.consts[c as usize].1,
+                                        Const::Int(k) if ((k as u32) & 0x7f80_0000) != 0
+                                    );
+                                sets_exp || self.may_be_non_finite(x, depth - 1)
                             }
                             _ => false,
                         }
@@ -546,9 +551,9 @@ impl Module {
                     Op::Phi(arms) if depth > 0 => {
                         arms.iter().any(|&(a, _)| self.may_be_non_finite(a, depth - 1))
                     }
-                    Op::Cast(Cast::Bitcast, x) if depth > 0 => {
-                        self.may_be_non_finite(*x, depth - 1)
-                    }
+                    // SSA bitcasts cannot form cycles: preserve depth across
+                    // `f32 -> i32 -> And/Or/Xor -> i32 -> f32` chains.
+                    Op::Cast(Cast::Bitcast, x) => self.may_be_non_finite(*x, depth),
                     _ => false,
                 }
             }
