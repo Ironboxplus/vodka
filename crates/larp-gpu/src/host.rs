@@ -9786,6 +9786,7 @@ impl Host {
                     // scoped to the compared resources instead of a global UAV flush.
                     let mut uav_seen = FastSet::default();
                     let mut uavs = Vec::with_capacity(plan.ranges.len().min(32));
+                    let mut kept_before: Vec<ID3D12Resource> = Vec::new();
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         if uav_seen.insert(r.shadow.buffer.as_raw() as usize) {
                             uavs.push(uav_barrier_for(&r.shadow.buffer));
@@ -9793,12 +9794,14 @@ impl Host {
                         if let Some((_, Some(before), _)) = r.shadow.card_sides()
                             && uav_seen.insert(before.as_raw() as usize)
                         {
-                            uavs.push(uav_barrier_for(before));
+                            uavs.push(uav_barrier_for(&before));
+                            kept_before.push(before);
                         }
                     }
                     if !uavs.is_empty() {
                         list.ResourceBarrier(&uavs);
                     }
+                    drop(kept_before);
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
