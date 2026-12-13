@@ -30,7 +30,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, VirtualAlloc, VirtualFree};
 
@@ -76,12 +79,12 @@ pub fn on_demand(kind: u32, flags: u64, protect: u32) -> bool {
 pub fn reserved(base: usize, len: usize, protect: u32) {
     PROTECT.store(protect as usize, Relaxed);
     RANGE[1].store(base + len, Relaxed);
-    RANGE[0].store(base, Relaxed);
+    RANGE[0].store(base, Release);
     install();
 }
 
 fn in_range(at: usize) -> bool {
-    let base = RANGE[0].load(Relaxed);
+    let base = RANGE[0].load(Acquire);
     base != 0 && base <= at && at < RANGE[1].load(Relaxed)
 }
 
@@ -98,7 +101,6 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     let len = len.max(1);
     let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
     let mut live = live();
-    live.insert(at, len);
     let started = std::time::Instant::now();
     // SAFETY: pages of the heap's reservation; committing a committed page
     // leaves it as it is.
@@ -111,6 +113,7 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
         tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
         return;
     }
+    live.insert(at, len);
     let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
     COUNTS[1].fetch_max(now, Relaxed);
 }

@@ -94,6 +94,14 @@ pub(crate) const PASS_VERSION: [u16; 64] = [0; 64];
 /// Version promotion is monotonic via `PASS_VERSION[b].max(HOT_PASS_VERSION[b])`.
 pub(crate) const HOT_PASS_VERSION: [u16; 64] = {
     let mut v = [0u16; 64];
+    // Rev 1 across active hot stages: promotes #1141 (arcp 1/x), #1207 (FAST_MUL_LEGACY),
+    // hot-tier NVIDIA HOST_FLOAT=0b111, and Ada Wave32 opt.rs passes (u16 pack/unpack,
+    // RAR barrier dedup, uniform-branch quad derivatives) for hot gameplay shaders only
+    // while keeping ~81k cold never-drawn pipelines at Warm::Skip.
+    v[0] = 1; // FEAT_STAGE_VERTEX
+    v[1] = 1; // FEAT_STAGE_PIXEL
+    v[2] = 1; // FEAT_STAGE_COMPUTE
+    v[3] = 1; // FEAT_STAGE_MESH
     // Rev 1: fix fold_mesh_wave32 drop_unused_functions() + sound abort_block/wave handling.
     v[18] = 1; // FEAT_USED_MESH_FOLDABLE
     v
@@ -923,6 +931,15 @@ fn is_shader_hot_in(rt: &Runtime, shader_hash: u64) -> bool {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&shader_hash)
+}
+
+/// Whether `container` is currently in the hot promotion tier (`drawn-pipelines.txt`,
+/// compute, quad, or `--all`), used to route NVIDIA `HOST_FLOAT=0b111` exclusively
+/// to hot translations without mutating the global cold-cache env identity.
+pub(crate) fn is_shader_hot(container: &[u8]) -> bool {
+    STATE
+        .get()
+        .is_some_and(|rt| is_shader_hot_in(rt, container_hash64(container)))
 }
 
 /// Initializes the incremental dependency index beside `warm-manifest-v1.bin`.

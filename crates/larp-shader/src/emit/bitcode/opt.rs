@@ -617,7 +617,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -776,8 +776,13 @@ impl Module {
         None
     }
 
-    /// Drops redundant back-to-back `dx.op.barrier` calls within a block when no
-    /// memory read or write stands between them and one barrier's fence flags cover the other.
+    /// Drops redundant `dx.op.barrier` calls within a block:
+    /// 1. Back-to-back barriers with no memory read or write between them when
+    ///    one barrier's fence flags cover the other.
+    /// 2. RAR-only sandwiched barriers (`B_prev .. [reads only] .. B_mid .. [reads only] .. B_next`)
+    ///    where ZERO writes/atomics/Effect::Writes occur on either side and both
+    ///    `B_prev` and `B_next` cover `B_mid`'s mode bits. Never drops a barrier
+    ///    bordering a store/atomic (WAR/WAW/RAW) or a block's tail barrier.
     fn dedup_barriers(&mut self) {
         let effects = self.effects();
         for b in 0..self.blocks.len() {
@@ -818,6 +823,50 @@ impl Module {
                     };
                     if sync_break {
                         last = None;
+                    }
+                }
+            }
+            // Pass 2: RAR-only sandwiched barrier dedup. Each surviving barrier
+            // is recorded as `(pos, mode, had_write_since_prev_barrier)`.
+            let mut bars: Vec<(usize, u32, bool)> = Vec::new();
+            let mut had_write = true;
+            for (pos, &inst_idx) in body.iter().enumerate() {
+                if !keep[pos] {
+                    continue;
+                }
+                if let Some(mode) = self.barrier_mode(inst_idx) {
+                    bars.push((pos, mode, had_write));
+                    had_write = false;
+                } else {
+                    let writes = match &self.insts[inst_idx as usize].op {
+                        Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+                        Op::Call(f, _) => {
+                            self.funcs[*f as usize].name == "dx.op.barrier"
+                                || self.class(&effects, inst_idx) == Effect::Writes
+                        }
+                        _ => false,
+                    };
+                    if writes {
+                        had_write = true;
+                    }
+                }
+            }
+            if bars.len() >= 3 {
+                let mut prev_idx = 0usize;
+                for mid in 1..bars.len() - 1 {
+                    let (_, prev_mode, _) = bars[prev_idx];
+                    let (mid_pos, mid_mode, write_before_mid) = bars[mid];
+                    let (_, next_mode, write_after_mid) = bars[mid + 1];
+                    if !write_before_mid
+                        && !write_after_mid
+                        && (prev_mode & mid_mode) == mid_mode
+                        && (next_mode & mid_mode) == mid_mode
+                    {
+                        keep[mid_pos] = false;
+                        changed = true;
+                        // Keep `prev_idx` as the covering barrier before `mid + 1`.
+                    } else {
+                        prev_idx = mid;
                     }
                 }
             }
@@ -1702,6 +1751,13 @@ impl Module {
     }
 
     fn quad_float_read(&self, v: V, reads: &HashSet<V>) -> Option<(V, u64)> {
+        if reads.contains(&v)
+            && let Some(&[code, x, lane]) = self.call_args(v, "dx.op.quadReadLaneAt.f32")
+            && let Some((32, lane)) = self.int_k(lane)
+            && self.int_value(code) == Some(122)
+        {
+            return Some((x, lane));
+        }
         let &Op::Cast(Cast::Bitcast, read) = self.op_of(v)? else {
             return None;
         };
@@ -1738,7 +1794,59 @@ impl Module {
         Some((x, opcode, b as u32))
     }
 
+    /// Expands `self.whole_quad` along post-simplified CFG edges that are
+    /// provably quad-uniform and free of `dx.op.discard`: a block `t` becomes
+    /// whole-quad when it has at least one predecessor and every predecessor
+    /// `p` is already whole-quad, contains no `dx.op.discard`, and exits via
+    /// either `Term::Br(t)` or a wave-uniform `Term::Cond(cond, ..)`.
+    fn expand_whole_quad(&mut self) {
+        if self.whole_quad.is_empty() || self.blocks.len() <= 1 {
+            return;
+        }
+        let tree = self.dominators();
+        let ff = self.fixed_funcs();
+        let mut uniform = vec![false; self.insts.len()];
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                uniform[i as usize] = self.uniform_inst(i, &uniform, false, &ff);
+            }
+        }
+        let has_discard: Vec<bool> = self
+            .blocks
+            .iter()
+            .map(|blk| {
+                blk.body.iter().any(|&i| {
+                    matches!(&self.insts[i as usize].op, Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.discard")
+                })
+            })
+            .collect();
+        let edge_uniform = |pred_b: usize| -> bool {
+            if !self.whole_quad.contains(&pred_b) || has_discard[pred_b] {
+                return false;
+            }
+            match self.blocks[pred_b].term {
+                Term::Br(_) => true,
+                Term::Cond(c, _, _) => self.uniform_value(c, &uniform),
+                Term::Ret | Term::Unreachable => false,
+            }
+        };
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &tree.order {
+                if self.whole_quad.contains(&b) || tree.preds[b].is_empty() {
+                    continue;
+                }
+                if tree.preds[b].iter().all(|&p| edge_uniform(p)) {
+                    self.whole_quad.insert(b);
+                    changed = true;
+                }
+            }
+        }
+    }
+
     fn fold_quad_derivatives(&mut self) {
+        self.expand_whole_quad();
         for block in 0..self.blocks.len() {
             if !self.whole_quad.contains(&block) {
                 continue;
@@ -1749,7 +1857,9 @@ impl Module {
                 if let Some((x, opcode, lane)) = self.quad_difference(i, &reads) {
                     let (float, i32t) = (self.float(), self.int(32));
                     let input = *floats.entry(x).or_insert_with(|| {
-                        if let Some(&Op::Cast(Cast::Bitcast, f)) = self.op_of(x)
+                        if self.type_of(x) == float {
+                            x
+                        } else if let Some(&Op::Cast(Cast::Bitcast, f)) = self.op_of(x)
                             && self.type_of(f) == float
                         {
                             f
@@ -1774,7 +1884,7 @@ impl Module {
                     self.insts[i as usize].op = Op::Call(f, vec![code, fine, lane]);
                 } else if let Op::Call(f, _) = self.insts[i as usize].op {
                     match self.funcs[f as usize].name.as_str() {
-                        "dx.op.quadReadLaneAt.i32" => {
+                        "dx.op.quadReadLaneAt.i32" | "dx.op.quadReadLaneAt.f32" => {
                             reads.insert(V::Inst(i));
                         }
                         "dx.op.discard" => reads.clear(),
@@ -2292,7 +2402,8 @@ impl Module {
                                 return Some(inner);
                             }
                             if let V::Inst(ai) = inner
-                                && let Op::Bin(Bin::Add, x, y) = self.insts[ai as usize].op
+                                && let Op::Bin(Bin::Add | Bin::Or | Bin::Xor, x, y) =
+                                    self.insts[ai as usize].op
                             {
                                 let p_bits = (m32 + 1).trailing_zeros();
                                 let rem = if self.low_zero_bits(x) >= p_bits {
@@ -2422,6 +2533,44 @@ impl Module {
                         }
                     }
                     _ => {}
+                }
+                // Bit-exact high-half unpack forwarding:
+                // - `((x | y) >>u k)` or `((x ^ y) >>u k)` drops `x` when `x < 2^k` (e.g. u16 pack).
+                // - `((x & mask) >>u k)` drops `mask` when all bits `[k..32)` of `mask` are 1.
+                if op == Bin::LShr
+                    && bits == 32
+                    && let Some(kb) = kb.filter(|&n| n > 0 && n < 32)
+                {
+                    let kb32 = kb as u32;
+                    let low_max = (1u32 << kb32) - 1;
+                    match self.op_of(a) {
+                        Some(&Op::Bin(Bin::Or | Bin::Xor, x, y)) => {
+                            if self.u32_upper_bound(x, 4) <= low_max {
+                                self.insts[i as usize].op = Op::Bin(Bin::LShr, y, b);
+                                *changed = true;
+                                return None;
+                            }
+                            if self.u32_upper_bound(y, 4) <= low_max {
+                                self.insts[i as usize].op = Op::Bin(Bin::LShr, x, b);
+                                *changed = true;
+                                return None;
+                            }
+                        }
+                        Some(&Op::Bin(Bin::And, x, y)) => {
+                            let top_ones = u32::MAX >> kb32;
+                            if self.int_k(y).is_some_and(|(w, m)| w == 32 && ((m as u32) >> kb32) == top_ones) {
+                                self.insts[i as usize].op = Op::Bin(Bin::LShr, x, b);
+                                *changed = true;
+                                return None;
+                            }
+                            if self.int_k(x).is_some_and(|(w, m)| w == 32 && ((m as u32) >> kb32) == top_ones) {
+                                self.insts[i as usize].op = Op::Bin(Bin::LShr, y, b);
+                                *changed = true;
+                                return None;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 if op == Bin::LShr
                     && let Some(kb) = kb.filter(|&n| n < u64::from(bits))
@@ -5985,6 +6134,20 @@ impl Module {
                 }
                 if self.is_host_table_read(idx) {
                     return in_header;
+                }
+                // A constant read through a handle the program picks from the
+                // view heap only runs where the slot holds a constant view: the
+                // scalar load reads the host's table of strides first and reads
+                // the slot as raw bytes where it holds a buffer view. Moved out
+                // of that branch, the read takes a buffer view's descriptor for
+                // a constant view's, and the card fetches from an address that
+                // no allocation owns. A read of a bound constant view has no
+                // such guard and may move.
+                if short.starts_with("cbufferLoadLegacy") {
+                    return in_header
+                        || args
+                            .get(1)
+                            .is_some_and(|&h| self.singleton_binding(h).is_some());
                 }
                 true
             }
@@ -10749,6 +10912,109 @@ mod pr3145_tests {
     }
 
     #[test]
+    fn a_constant_read_from_a_heap_slot_stays_in_its_branch_of_a_loop() {
+        let Kit {
+            mut m,
+            b: pre,
+            writes,
+            ..
+        } = kit();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let create_ty = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+        let create = m.function(
+            "dx.op.createHandleFromBinding",
+            create_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let create_heap = m.function(
+            "dx.op.createHandleFromHeap",
+            heap_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+        let annotate = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let cb_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let cbuffer = m.function(
+            "dx.op.cbufferLoadLegacy.i32",
+            cb_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
+        let gid_ty = m.func_ty(i32t, vec![i32t]);
+        let gid_fn = m.function("dx.op.groupId.i32", gid_ty, Some(Attr::ReadNone), false);
+
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let four = m.i32(4);
+        let cbv_kind = m.i8(2);
+        let bind = m.aggregate(bind_ty, &[zero, zero, zero, cbv_kind]);
+        let thirteen = m.i32(13);
+        let size = m.i32(0x1_0000);
+        let props = m.aggregate(props_ty, &[thirteen, size]);
+        let op_create = m.i32(217);
+        let op_heap = m.i32(218);
+        let op_ann = m.i32(216);
+        let op_cb = m.i32(59);
+        let f_false = m.bool(false);
+
+        let hdr = m.new_block();
+        let arm = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+        let slot = m.call(pre, gid_fn, vec![zero]);
+        let raw_heap = m.call(pre, create_heap, vec![op_heap, slot, f_false, f_false]);
+        let heap = m.call(pre, annotate, vec![op_ann, raw_heap, props]);
+        let raw_bound = m.call(pre, create, vec![op_create, bind, zero, f_false]);
+        let bound = m.call(pre, annotate, vec![op_ann, raw_bound, props]);
+        m.terminate(pre, Term::Br(hdr));
+
+        let iv = m.phi(hdr, i32t);
+        let constant_view = m.cmp(hdr, pred::EQ, slot, zero);
+        m.terminate(hdr, Term::CondBr(constant_view, arm, latch));
+
+        let from_heap = m.call(arm, cbuffer, vec![op_cb, heap, zero]);
+        let from_bound = m.call(arm, cbuffer, vec![op_cb, bound, zero]);
+        m.call(arm, writes, vec![from_heap, from_bound]);
+        m.terminate(arm, Term::Br(latch));
+
+        let next_iv = m.bin(latch, Bin::Add, iv, one);
+        m.set_phi(iv, vec![(zero, pre), (next_iv, latch)]);
+        let more = m.cmp(latch, pred::IULT, next_iv, four);
+        m.terminate(latch, Term::CondBr(more, hdr, exit));
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(REUSE);
+
+        let reads_in = |b: usize| -> Vec<V> {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.cbufferLoadLegacy.i32")
+                })
+                .map(|&id| V::Inst(id))
+                .collect()
+        };
+        assert_eq!(
+            reads_in(arm),
+            vec![from_heap],
+            "the heap slot's constant read stays behind its check"
+        );
+        assert_eq!(
+            reads_in(pre),
+            vec![from_bound],
+            "the bound constant view's read leaves the loop"
+        );
+    }
+
+    #[test]
     fn a_join_of_one_value_and_two_equal_joins() {
         let Diamond {
             k: Kit { mut m, writes, .. },
@@ -13194,5 +13460,127 @@ mod pr3145_tests {
             .any(|&id| matches!(&s.m.insts[id as usize].op, Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.unary.f32" && s.m.int_value(args[0]) == Some(7)));
         assert!(!has_binary_f32, "med3(x, 0.0, 1.0) should collapse all FMin/FMax calls");
         assert!(has_sat, "med3(x, 0.0, 1.0) should fold to Saturate(x)");
+    }
+
+    #[test]
+    fn forwards_bit_exact_u16_pack_unpack_and_mask_lshr() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let ptr_lo = s.m.global("in_lo", s.t.i32, 3);
+        let ptr_hi = s.m.global("in_hi", s.t.i32, 3);
+        let ptr_a = s.m.global("in_a", s.t.i32, 3);
+        let ptr_out = s.m.global("out", s.t.i32, 3);
+
+        let k_ff = s.m.i32(0xffff);
+        let k_hi = s.m.i32(0xffff_0000);
+        let k16 = s.m.i32(16);
+
+        let lo_raw = s.m.load(b, ptr_lo);
+        let hi_raw = s.m.load(b, ptr_hi);
+        let a_raw = s.m.load(b, ptr_a);
+
+        // packed = (lo_raw & 0xffff) | ((hi_raw & 0xffff) << 16)
+        let lo = s.m.bin(b, Bin::And, lo_raw, k_ff);
+        let hi = s.m.bin(b, Bin::And, hi_raw, k_ff);
+        let hi_sh = s.m.bin(b, Bin::Shl, hi, k16);
+        let packed = s.m.bin(b, Bin::Or, lo, hi_sh);
+
+        // Unpack low and high halves + ((a_raw & 0xffff0000) | lo) >>u 16 -> a_raw >>u 16.
+        let un_lo = s.m.bin(b, Bin::And, packed, k_ff);
+        let un_hi = s.m.bin(b, Bin::LShr, packed, k16);
+        let a_hi = s.m.bin(b, Bin::And, a_raw, k_hi);
+        let packed2 = s.m.bin(b, Bin::Or, a_hi, lo);
+        let un_a = s.m.bin(b, Bin::LShr, packed2, k16);
+
+        let s0 = s.m.store(b, ptr_out, un_lo);
+        let s1 = s.m.store(b, ptr_out, un_hi);
+        let s2 = s.m.store(b, ptr_out, un_a);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.optimise(DEAD | FOLD | REUSE);
+
+        assert!(matches!(s.m.op_of(s0), Some(Op::Store(_, v)) if *v == lo));
+        assert!(matches!(s.m.op_of(s1), Some(Op::Store(_, v)) if *v == hi));
+        assert!(matches!(
+            s.m.op_of(s2),
+            Some(Op::Store(_, v)) if matches!(s.m.op_of(*v), Some(Op::Bin(Bin::LShr, x, sh)) if *x == a_raw && *sh == k16)
+        ));
+    }
+
+    #[test]
+    fn dedup_barriers_drops_rar_sandwich_only_and_preserves_war_and_tail() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let lds = s.m.global("lds", s.t.i32, 3);
+        let out = s.m.global("out", s.t.i32, 3);
+        let m9 = s.m.i32(9);
+        let one = s.m.i32(1);
+
+        // Write -> B1 -> Read -> B2 (RAR-only middle, droppable) -> Read -> B3 -> Write -> B4 (tail, must stay!)
+        s.m.store(b, lds, one);
+        s.op(b, "barrier", Attr::NoUnwind, s.t.void, 80, &[m9]);
+        let r1 = s.m.load(b, lds);
+        s.op(b, "barrier", Attr::NoUnwind, s.t.void, 80, &[m9]);
+        let r2 = s.m.load(b, lds);
+        s.op(b, "barrier", Attr::NoUnwind, s.t.void, 80, &[m9]);
+        let sum = s.m.bin(b, Bin::Add, r1, r2);
+        s.m.store(b, out, sum);
+        s.op(b, "barrier", Attr::NoUnwind, s.t.void, 80, &[m9]);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.optimise(DEAD);
+
+        let barriers = calls(&s.m, b, "dx.op.barrier");
+        assert_eq!(barriers.len(), 3, "only the RAR-sandwiched middle barrier should be dropped");
+    }
+
+    #[test]
+    fn fold_quad_derivatives_propagates_uniform_branches_only() {
+        let mut s = crate::emit::shader::Shader::new(true);
+        let b0 = s.entry;
+        let b_unif = s.m.new_block();
+        let b_div = s.m.new_block();
+        let b_end = s.m.new_block();
+        let p = s.m.global("out", s.t.f32, 3);
+
+        // Uniform condition from constant buffer load; divergent condition from lane load.
+        let cb = s.user_data_handle();
+        let row0 = s.m.i32(0);
+        let cbuf = s.op(b0, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cb, row0]);
+        let uword = s.m.extract(b0, cbuf, 0);
+        let ucond = s.m.cmp(b0, pred::NE, uword, row0);
+
+        let f_in = s.m.load(b0, p);
+        let x_in = s.m.cast(b0, Cast::Bitcast, f_in, s.t.i32);
+        let dcond = s.m.cmp(b0, pred::NE, x_in, row0);
+
+        s.m.mark_whole_quad(b0);
+        s.m.terminate(b0, Term::Cond(ucond, b_unif, b_end));
+
+        // b_unif: reached via uniform branch -> safe to fold DerivFineX!
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let q1u = s.op(b_unif, "quadReadLaneAt.i32", Attr::NoUnwind, s.t.i32, 122, &[x_in, k1]);
+        let q0u = s.op(b_unif, "quadReadLaneAt.i32", Attr::NoUnwind, s.t.i32, 122, &[x_in, k0]);
+        let f1u = s.m.cast(b_unif, Cast::Bitcast, q1u, s.t.f32);
+        let f0u = s.m.cast(b_unif, Cast::Bitcast, q0u, s.t.f32);
+        let diff_u = s.m.bin(b_unif, Bin::Sub, f1u, f0u);
+        s.m.store(b_unif, p, diff_u);
+        s.m.terminate(b_unif, Term::Cond(dcond, b_div, b_end));
+
+        // b_div: reached via lane-divergent branch -> MUST NOT fold!
+        let q1d = s.op(b_div, "quadReadLaneAt.i32", Attr::NoUnwind, s.t.i32, 122, &[x_in, k1]);
+        let q0d = s.op(b_div, "quadReadLaneAt.i32", Attr::NoUnwind, s.t.i32, 122, &[x_in, k0]);
+        let f1d = s.m.cast(b_div, Cast::Bitcast, q1d, s.t.f32);
+        let f0d = s.m.cast(b_div, Cast::Bitcast, q0d, s.t.f32);
+        let diff_d = s.m.bin(b_div, Bin::Sub, f1d, f0d);
+        s.m.store(b_div, p, diff_d);
+        s.m.terminate(b_div, Term::Br(b_end));
+
+        s.m.terminate(b_end, Term::Ret);
+        s.m.optimise(FOLD | DEAD | IDIOMS);
+
+        assert_eq!(calls(&s.m, b_unif, "dx.op.quadReadLaneAt.f32").len(), 1);
+        assert!(calls(&s.m, b_div, "dx.op.quadReadLaneAt.f32").is_empty());
     }
 }

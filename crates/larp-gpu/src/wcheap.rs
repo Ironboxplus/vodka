@@ -792,6 +792,9 @@ pub fn unlocking(lock: Lock) {
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
     if seen.is_some() && is_taken(&resource) {
+        if seen == Some(false) {
+            return;
+        }
         let now = crate::shadow::taken_written(resource.memory as u64);
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
@@ -934,6 +937,7 @@ pub fn released(memory: usize, cpu_kind: u8) {
     if cpu_kind > 1 {
         return;
     }
+    open().remove(&memory);
     if crate::regions::untake(memory) {
         crate::shadow::let_go_taken(memory as u64);
         #[cfg(feature = "diagnostics")]

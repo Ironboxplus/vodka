@@ -56,24 +56,37 @@ const RECORD: usize = 32;
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    // Profile storage is independent of pipeline descriptions. The actual
+    // post-processing settings are hashed separately in identity_now.
+    "LARP_DATA_DIR",
     "LARP_UPLOAD_ARENA_SHARED",
     "LARP_UPLOAD_ARENA_AHEAD",
     "LARP_HEAP_GROW_ONE",
     "LARP_UPLOAD_HEAP_RETAIN",
+    "LARP_HOST_RAM_FLOOR_MB",
     "LARP_ASYNC_RESIDENT",
     "LARP_MIPS_READ_POOL",
     "LARP_TEXTURE_ALLOC_INFO_CACHE",
     "LARP_TEXHEAP_FAST_SEARCH",
     "LARP_THIN_PRIORITY",
     "LARP_THIN_CORES",
+    "LARP_THIN_THREADS",
+    "LARP_THIN_EARLY_PRIORITY",
+    "LARP_THIN_LARGEST_FIRST",
+    "LARP_THIN_TRACE_MS",
+    "LARP_PSO_BIND_TRACE_US",
+    "LARP_PSO_PREBIND",
     "LARP_BG_ECORES",
     "LARP_PIPELINE_BANNER",
     "LARP_IN_WORLD_PIPELINE_WORKERS",
     "LARP_HITCH_MS",
     "LARP_RR_PREWARM_SR",
+    "LARP_RR_FRESH_FRAMES",
     "LARP_PRELOAD",
     "LARP_PRELOAD_NO_DEPTH",
     "LARP_KEEP_GRAPHICS_PIPELINES",
+    "LARP_KEEP_MIN_FREE_MB",
+    "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
     "LARP_KEPT_MIPS_MB",
@@ -99,6 +112,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_VSYNC",
     "LARP_TEARING",
     "LARP_NO_TEARING",
+    "LARP_PANEL_SCALE",
     "LARP_MOUSE_RAW_THREAD",
     "LARP_INPUT_SCRIPT",
     "LARP_INCREMENTAL_CACHE",
@@ -108,7 +122,6 @@ const RUNTIME_ONLY: &[&str] = &[
     // keeping them out of `env_identity` ensures `vodka prewarm`, CLI `vodka run`,
     // and `vodka-launcher.exe` share 100% of cached manifests & incremental indexes.
     "LARP_CACHE_DIR",
-    "LARP_DATA_DIR",
     "LARP_GAME_DIR",
     "LARP_DLSS_PATH",
     "LARP_DLSS_PRESET",
@@ -149,6 +162,19 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_NO_MODS",
     "LARP_THROTTLE_NV_COMPILER",
     "LARP_NV_COMPILER_PRIO",
+    // v0.7.0 + PR pure-runtime switches (never alter DXIL or D3D12 PSO blobs):
+    "LARP_PARACHUTE_GUARD",
+    "LARP_DROP_UNBUILT_RT",
+    "LARP_GUARD_RT_DISPATCH",
+    "LARP_TRACE_FOV",
+    "LARP_WINE_NO_SPARSE",
+    "LARP_TEX_JOB_LIMITS",
+    "LARP_TEX_SPEED_DEMOTE",
+    "LARP_FRAME_GENERATION_UI",
+    "LARP_DSTORAGE_PRIORITY",
+    "LARP_FG_WIRES",
+    "LARP_PIPELINE_SKIP_NEW_MS",
+    "LARP_STARTUP_PRETRANSLATE",
     // Host memory / alias-pool / submission-gap / v0.6.x / BCPack runtime switches:
     // never alter DXIL or D3D12 PSO blobs.
     "LARP_ALIAS_SHARE",
@@ -692,6 +718,9 @@ fn parts_now(dir: &Path) -> Option<Parts> {
             return None;
         }
     };
+    // Key the same active shadow variant as the pipeline workers. Without a
+    // selected adapter there is no reliable replacement identity to reuse.
+    crate::host::host()?;
     let mut parts = parts_without_exe(dir);
     parts.exe = exe;
     parts.replacements = crate::shader_replace::identity();
@@ -712,6 +741,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
     hash.update(&float_bits.to_le_bytes());
+    crate::shader_cache::hash_amd_settings(&mut hash);
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
@@ -728,6 +758,16 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
             None => {
                 hash.update(&[0]);
             }
+        }
+    }
+    for name in larp_shader::EXTRA_SWITCHES {
+        if let Some(value) = std::env::var_os(name) {
+            let value = value.as_encoded_bytes();
+            hash.update(&(name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+            hash.update(&[1]);
+            hash.update(&(value.len() as u64).to_le_bytes());
+            hash.update(value);
         }
     }
     // Fold non-default post-processing strips (`settings.ini` or env vars) into
@@ -899,17 +939,22 @@ mod tests {
             decode(&bytes, &changed.identity())
         };
         for key in [
-            "LARP_NO_TEARING", "LARP_PERF_OVERLAY", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
+            "LARP_NO_TEARING", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
             "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_SUBRENDER_WORKERS",
             "LARP_ASYNC_COMPUTE", "LARP_MIP_BIAS", "LARP_DLSS_INT8", "LARP_MFG_UNLOCKER", "LARP_RT",
+            "LARP_HOST_RAM_FLOOR_MB", "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
+            "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
+            "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
+            "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
+            "LARP_PARACHUTE_GUARD", "LARP_TEX_JOB_LIMITS", "LARP_FRAME_GENERATION_UI", "LARP_DSTORAGE_PRIORITY",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
         for key in [
-            "LARP_INPUT_SCRIPT_2", "LARP_DS_UNKNOWN", "LARP_SHADER_REPLACE", "VKD3D_CONFIG",
+            "LARP_INPUT_SCRIPT_2", "LARP_DS_UNKNOWN", "LARP_SHADER_REPLACE", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
         }
@@ -917,7 +962,11 @@ mod tests {
 
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
+        let inputs = larp_shader::SWITCHES
+            .iter()
+            .chain(larp_shader::EXTRA_SWITCHES.iter())
+            .copied()
+            .chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");

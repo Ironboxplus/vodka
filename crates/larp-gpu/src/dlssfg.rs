@@ -300,6 +300,9 @@ pub fn status() -> String {
     if asked == 0 {
         return String::new();
     }
+    if ASKED_GENERATOR.load(Relaxed) == 3 {
+        return "XeSS frame generation is unavailable. Enable it at startup with libxess_fg.dll and libxell.dll installed.".to_owned();
+    }
     let (generator, most) = match offered() {
         Ok(found) => found,
         Err(why) => return format!("Not there: {why}."),
@@ -310,13 +313,14 @@ pub fn status() -> String {
         return "Needs the layer's upscaler (DLSS or FSR) on.".to_owned();
     }
     let count = asked.min(most);
-    let mut said = if (running(), generated_each()) != (Some(generator), count) {
-        format!("{}: taken at the title's next present.", generator.name())
+    let active = (running(), generated_each()) == (Some(generator), count);
+    if generator == Generator::Dlss {
+        return dlss_status(asked, most, active.then(|| SL_PRESENTS.load(Relaxed)));
+    }
+    let mut said = if active {
+        format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version())
     } else {
-        match generator {
-            Generator::Dlss => format!("DLSS generates {count} to each frame ({}x); Streamline shows and paces them.", count + 1),
-            Generator::Fsr => format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version()),
-        }
+        format!("{}: taken at the title's next present.", generator.name())
     };
     if asked > most {
         said.push_str(&format!(" Its most is {}x.", most + 1));
@@ -339,7 +343,13 @@ fn asked() -> u32 {
 }
 
 /// The generator asked for, and the count asked for within what it offers.
+/// For XeSS, 0 (FSR's, which turns the layer's generation off): that is
+/// Intel's swap chain (`crate::xefg`), taken at startup, and the layer's
+/// own generators never stand in for it.
 fn wanted() -> (Generator, u32) {
+    if ASKED_GENERATOR.load(Relaxed) == 3 {
+        return (Generator::Fsr, 0);
+    }
     let generator = chosen();
     match OFFERED[generator.index()].get() {
         Some(Ok(most)) if can(generator) => (generator, asked().min(most_now(generator, *most))),
@@ -956,6 +966,8 @@ struct Presenting {
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
+    /// The wire meshes' passes (`crate::fgwires`), once a frame of Streamline's wanted them.
+    wires: Option<Arc<crate::fgwires::Context>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
@@ -996,6 +1008,7 @@ impl Presenting {
             lists: Vec::new(),
             pictures: None,
             feature: None,
+            wires: None,
             refused: None,
             retiring: Vec::new(),
             waiting: VecDeque::new(),
@@ -1073,6 +1086,32 @@ impl Presenting {
     /// Keeps `thing` until the list of ours run last has finished.
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
         self.retiring.push((self.sent, thing));
+    }
+
+    /// The wire meshes' passes (`crate::fgwires`) for a depth texture like `depth`; none where they are switched
+    /// off or could not be made (said once, and not tried again).
+    fn wires_for(&mut self, host: &Host, depth: &ID3D12Resource) -> Option<Arc<crate::fgwires::Context>> {
+        static REFUSED: AtomicBool = AtomicBool::new(false);
+        if !crate::fgwires::enabled() || REFUSED.load(Relaxed) {
+            return None;
+        }
+        if let Some(fits) = self.wires.as_ref().filter(|w| w.fits(depth)) {
+            return Some(fits.clone());
+        }
+        match crate::fgwires::Context::make(&host.device, depth) {
+            Ok(made) => {
+                let made = Arc::new(made);
+                if let Some(old) = self.wires.replace(made.clone()) {
+                    self.retire(Box::new(old));
+                }
+                Some(made)
+            }
+            Err(why) => {
+                REFUSED.store(true, Relaxed);
+                crate::fgwires::said_failed(&why);
+                None
+            }
+        }
     }
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
@@ -1608,9 +1647,48 @@ static SL_EACH: AtomicU32 = AtomicU32::new(0);
 static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 
+// The presentation thread keeps the last eight valid Streamline counts, one
+// per byte. F10 can read a single snapshot without another SDK call or lock.
+static SL_PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+// Streamline reports the preceding present. Clear the old history on a
+// reset and discard the reset present itself when its count arrives.
+fn continuous_interval(skip_previous: &AtomicBool, reset: bool) -> bool {
+    !skip_previous.swap(reset, Relaxed) && !reset
+}
+
+fn recent_presents(previous: u64, continuous: bool, state: Option<(u32, u32, u32)>) -> u64 {
+    match state {
+        Some((0, n @ 1..=255, _)) if continuous => (previous << 8) | u64::from(n),
+        _ => 0,
+    }
+}
+
+/// Counts are generated frames. Streamline's observations include the real
+/// frame too. None means the requested mode hasn't taken effect yet.
+fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
+    let configured = asked.min(most) + 1;
+    let mut said = match recent {
+        None => "DLSS: taken at the title's next present.".to_owned(),
+        Some(0) => format!("DLSS {configured}x configured, waiting for samples."),
+        Some(history) => {
+            let counts = history.to_ne_bytes();
+            let samples = counts.iter().filter(|&&n| n != 0).count();
+            let shown: u32 = counts.into_iter().map(u32::from).sum();
+            let average = f64::from(shown) / samples as f64;
+            format!("DLSS {configured}x configured, recent average {average:.1}x.")
+        }
+    };
+    if asked > most {
+        said.push_str(&format!(" {}x requested, cap {}x.", asked + 1, most + 1));
+    }
+    said
+}
+
 /// Streamline's frame generation off, its resources kept.
 fn streamline_off() {
     crate::streamline::dlssg(false, 1);
+    SL_PRESENTS.store(0, Relaxed);
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
@@ -1672,11 +1750,13 @@ fn streamline_frame(
     count: u32,
 ) -> bool {
     let _zone = larp_tracy::zone!("frame generation: Streamline's inputs");
-    if count != SL_EACH.load(Relaxed) {
+    let changed = count != SL_EACH.load(Relaxed);
+    if changed {
         if count == 0 {
             streamline_off();
             return false;
         }
+        SL_PRESENTS.store(0, Relaxed);
         SL_EACH.store(count, Relaxed);
         GENERATED_EACH.store(count, Relaxed);
         RUNNING.store(Generator::Dlss.index() as u32 + 1, Relaxed);
@@ -1701,6 +1781,7 @@ fn streamline_frame(
     static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
     let off = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
         counter.fetch_add(1, Relaxed);
+        SL_PRESENTS.store(0, Relaxed);
         *earlier = None;
         if SL_WAS_ON.swap(false, Relaxed) {
             tracing::info!(reason, "DLSS frame generation: paused for frame");
@@ -1787,6 +1868,9 @@ fn streamline_frame(
         sl_stretched(p, window, format)
     };
     let stretch = size != window;
+    // Streamline is given a depth without the wires of the frame's meshes (`crate::fgwires`), written on the list
+    // that tags it.
+    let wires = p.wires_for(host, &inputs.copies.depth);
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
     let ran = p.run(host, |list| {
@@ -1838,12 +1922,21 @@ fn streamline_frame(
                 }
             }
         }
+        let guides = crate::fgwires::Guides {
+            depth: &inputs.copies.depth,
+            render: inputs.render,
+            planes: inputs.planes,
+            depth_inverted: inputs.depth_inverted,
+        };
+        let bare = wires.as_deref().filter(|w| {
+            w.prepare(&host.device, list, &guides).map_err(|why| crate::fgwires::said_failed(&why)).is_ok()
+        });
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
         tagged = crate::streamline::tag(
             frame,
             list,
             crate::streamline::Tag {
-                texture: &inputs.copies.depth,
+                texture: bare.map_or(&inputs.copies.depth, |w| w.depth()),
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.render[0], inputs.render[1]),
             },
@@ -1859,7 +1952,7 @@ fn streamline_frame(
             }),
         );
     });
-    p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
+    p.retire(Box::new((hudless.clone(), inputs.copies.clone(), wires)));
     if !ran || !tagged {
         *held(&SL_WARPED) = None;
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
@@ -1867,7 +1960,11 @@ fn streamline_frame(
     *held(&SL_WARPED) = warped_for_present;
     static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
     const POST_REARM_GRACE: u32 = 5;
+    static SKIP_PREVIOUS: AtomicBool = AtomicBool::new(false);
+    let continuous = continuous_interval(&SKIP_PREVIOUS, reset);
     let rearm = |requested, grace| {
+        SL_PRESENTS.store(0, Relaxed);
+        SKIP_PREVIOUS.store(true, Relaxed);
         let result = crate::streamline::dlssg_rearm(requested);
         // Only allow estimated presentations after a successful off call.
         REARM_GRACE.store(if result.is_some() { grace } else { 0 }, Relaxed);
@@ -1901,6 +1998,7 @@ fn streamline_frame(
         SL_EACH.store(active_count, Relaxed);
         GENERATED_EACH.store(active_count, Relaxed);
     }
+    let continuous = continuous && focused && !changed && active_count == count;
     *earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(active_count), Relaxed);
@@ -1910,6 +2008,9 @@ fn streamline_frame(
     // SL_STUCK_AFTER presents in a row, it is switched off (on again at the
     // next frame), at most SL_STUCK_TRIES times until it shows more again.
     let state = crate::streamline::dlssg_state();
+    // This reading covers the preceding interval. Exclude transitions and
+    // record it before F9 applies its post-rearm grace estimate.
+    SL_PRESENTS.store(recent_presents(SL_PRESENTS.load(Relaxed), continuous, state), Relaxed);
     let (status, presented) = if let Some((status, presented, most)) = state {
         // The panel's shown rate (F9) counts only the frames Streamline actually
         // generated. Allow a brief post-rearm grace window (5 presents) so
@@ -2024,6 +2125,7 @@ pub(crate) fn before_resize() {
         // Off for the resize (DLSS-G presents on a thread of its own while
         // on); the next frame with inputs turns it on again.
         crate::streamline::resizing();
+        SL_PRESENTS.store(0, Relaxed);
         *held(&SL_EARLIER) = None;
         if let Some(p) = held(&SL_SIDE).as_ref() {
             p.wait();
@@ -2110,7 +2212,51 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, COPY_SLOTS, CopySlot, copy_slot};
+    use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+
+    #[test]
+    fn dlss_status_separates_configured_and_reported_frames() {
+        assert_eq!(dlss_status(3, 1, None), "DLSS: taken at the title's next present. 4x requested, cap 2x.");
+        let mut seen = 0;
+        assert!(dlss_status(1, 3, Some(seen)).contains("waiting for samples"));
+        // A reported 1 stays 1 even during F9's five-present grace period.
+        for _ in 0..5 {
+            seen = recent_presents(seen, true, Some((0, 1, 1)));
+        }
+        assert_eq!(dlss_status(1, 3, Some(seen)), "DLSS 2x configured, recent average 1.0x.");
+        assert_eq!(
+            dlss_status(3, 1, Some(seen)),
+            "DLSS 2x configured, recent average 1.0x. 4x requested, cap 2x."
+        );
+        for _ in 0..4 {
+            seen = recent_presents(seen, true, Some((0, 2, 1)));
+        }
+        assert!(dlss_status(1, 3, Some(seen)).ends_with("1.5x."));
+        for _ in 0..4 {
+            seen = recent_presents(seen, true, Some((0, 2, 1)));
+        }
+        assert!(dlss_status(1, 3, Some(seen)).ends_with("2.0x."));
+    }
+
+    #[test]
+    fn reset_present_is_discarded_when_its_count_arrives() {
+        let skip = AtomicBool::new(false);
+        let mut history = 0;
+        for (reset, count, expected) in [(false, 3, 3), (true, 3, 0), (false, 1, 0), (false, 3, 3)] {
+            history = recent_presents(history, continuous_interval(&skip, reset), Some((0, count, 3)));
+            assert_eq!(history, expected);
+        }
+    }
+
+    #[test]
+    fn dlss_status_discards_stale_and_unavailable_counts() {
+        let prior = recent_presents(0, true, Some((0, 4, 3)));
+        assert!(dlss_status(3, 3, Some(prior)).ends_with("4.0x."));
+        assert_eq!(recent_presents(prior, false, Some((0, 4, 3))), 0);
+        for invalid in [None, Some((1, 2, 1)), Some((0, 0, 1)), Some((0, u32::MAX, 1))] {
+            assert_eq!(recent_presents(prior, true, invalid), 0);
+        }
+    }
 
     #[test]
     fn input_copy_pool_uses_only_idle_slots() {

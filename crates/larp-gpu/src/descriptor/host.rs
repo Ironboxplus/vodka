@@ -16,6 +16,106 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+/// Hard defensive bound on bitset slot indices (D3D12 shader-visible CBV/SRV/UAV
+/// heaps are capped at 1,000,000 slots; 2^21 caps backing memory at 256 KiB).
+const MAX_BUFFER_SLOT: u32 = 1 << 21;
+
+/// Dense bitset tracking which title descriptor slots hold buffer views.
+///
+/// Replaces `BTreeSet<u32>` so per-slot writes, frees, and snapshots avoid tree
+/// node pointer chasing and heap traffic.
+#[derive(Default)]
+struct BufferSlotBits {
+    words: Vec<u64>,
+    count: usize,
+}
+
+impl BufferSlotBits {
+    #[inline]
+    fn insert(&mut self, index: u32) -> bool {
+        debug_assert!(index < MAX_BUFFER_SLOT);
+        if index >= MAX_BUFFER_SLOT {
+            return false;
+        }
+        let word = index as usize / 64;
+        if word >= self.words.len() {
+            self.words.resize(word + 1, 0);
+        }
+        let bit = 1u64 << (index % 64);
+        let added = self.words[word] & bit == 0;
+        if added {
+            self.words[word] |= bit;
+            self.count += 1;
+        }
+        added
+    }
+
+    #[inline]
+    fn remove(&mut self, index: u32) -> bool {
+        let word = index as usize / 64;
+        let Some(entry) = self.words.get_mut(word) else {
+            return false;
+        };
+        let bit = 1u64 << (index % 64);
+        let present = *entry & bit != 0;
+        if present {
+            *entry &= !bit;
+            self.count -= 1;
+        }
+        present
+    }
+
+    #[inline]
+    fn contains(&self, index: u32) -> bool {
+        let word = index as usize / 64;
+        self.words.get(word).is_some_and(|w| w & (1u64 << (index % 64)) != 0)
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[inline]
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    fn collect_all(&self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.count);
+        for (word_idx, &w) in self.words.iter().enumerate() {
+            let mut bits = w;
+            let base = (word_idx * 64) as u32;
+            while bits != 0 {
+                out.push(base + bits.trailing_zeros());
+                bits &= bits - 1;
+            }
+        }
+        out
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn collect_from(&self, from: u32, most: usize) -> Vec<u32> {
+        let mut out = Vec::with_capacity(most.min(self.count));
+        if most == 0 {
+            return out;
+        }
+        let start_word = from as usize / 64;
+        if start_word >= self.words.len() {
+            return out;
+        }
+        for (offset, &w) in self.words[start_word..].iter().enumerate() {
+            let word_idx = start_word + offset;
+            let mut bits = if offset == 0 { w & (!0u64 << (from % 64)) } else { w };
+            let base = (word_idx * 64) as u32;
+            while bits != 0 {
+                out.push(base + bits.trailing_zeros());
+                if out.len() == most {
+                    return out;
+                }
+                bits &= bits - 1;
+            }
+        }
+        out
+    }
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -66,8 +166,7 @@ pub(crate) struct HostHeap {
     /// given back (changed under `next`'s lock; `u32::MAX`: none). Until
     /// something is given back the free runs only shrink, so a run of that
     /// length or longer is refused without the search, which walks the
-    /// whole ring under the lock every taker needs. (A free run that lies
-    /// across the place the search starts from is seen by neither.)
+    /// whole ring under the lock every taker needs.
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
@@ -87,7 +186,7 @@ pub(crate) struct HostHeap {
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
     /// buffers from the whole heap.
-    buffers: Mutex<std::collections::BTreeSet<u32>>,
+    buffers: Mutex<BufferSlotBits>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
@@ -234,6 +333,12 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// or past it reads.
 const UNCAPPED_VIEWS: u32 = 1 << 21;
 
+// vkd3d can accept a larger heap even though replacement shaders still
+// require the portable layout (PR #204).
+fn probe_large_heap(wine: bool, amd: bool, uncapped: Option<&str>) -> bool {
+    !wine && (!amd || uncapped.is_some_and(|v| v.trim() == "1"))
+}
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -264,7 +369,15 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let views = if fits(UNCAPPED_VIEWS) {
+        // The replacement lighting shaders use the portable heap's fixed slots.
+        // On Radeon, translating for the larger heap also crashes amdxc64
+        // on RT resolves (vodka-rdna 1e96b93). Other drivers keep the probe.
+        let probe = probe_large_heap(
+            crate::host::on_wine(),
+            larp_shader::emit::host_is_amd(),
+            std::env::var("LARP_UNCAPPED_VIEWS").ok().as_deref(),
+        );
+        let views = if probe && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
@@ -521,10 +634,11 @@ impl HostHeap {
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
-        // used-resource entry names) read a wild address. Every slot starts
-        // null instead.
+        // used-resource entry names) read a wild address. Every title slot
+        // starts null instead (for sampler heaps, leave the linear fallback
+        // slots in `count..size` intact).
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(kind, size) {
+        if let Err(e) = h.fill_null(kind, null_fill_count(sampler, count, size)) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
@@ -542,14 +656,17 @@ impl HostHeap {
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
-        const BLOCK: u32 = 1 << 16;
+        let block_size = null_fill_block_size(total);
+        if block_size == 0 {
+            return Ok(());
+        }
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_size,
                     ..Default::default()
                 })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -562,14 +679,14 @@ impl HostHeap {
                 null_view(start);
             }
             let mut filled = 1;
-            while filled < BLOCK {
-                let n = filled.min(BLOCK - filled);
+            while filled < block_size {
+                let n = filled.min(block_size - filled);
                 host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                 filled += n;
             }
             let mut done = 0;
             while done < total {
-                let n = BLOCK.min(total - done);
+                let n = block_size.min(total - done);
                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                 done += n;
             }
@@ -582,6 +699,22 @@ impl HostHeap {
     fn null_sampler(&self, index: u32) {
         null_sampler(self.cpu(index));
     }
+}
+
+/// Number of initial slots `fill_null` makes null: a view heap's every slot;
+/// a sampler heap's title slots only, as `count..size` already holds the
+/// linear fallback samplers written when the heap is made.
+#[inline]
+fn null_fill_count(sampler: bool, count: u32, size: u32) -> u32 {
+    if sampler { count } else { size }
+}
+
+/// Staging block size for `fill_null`: at most 64K descriptors, and no more
+/// than the slots filled (a 2,048-slot sampler heap gets a 2,048-slot block,
+/// not a 64K one).
+#[inline]
+fn null_fill_block_size(total: u32) -> u32 {
+    total.min(1 << 16)
 }
 
 /// A plain point sampler at `at`.
@@ -1002,7 +1135,11 @@ impl DynamicSlots {
         }
         let next = self.next as usize;
         let len = self.len as usize;
-        let first = self.find_run_in(next, len, n).or_else(|| self.find_run_in(0, next, n))?;
+        // The second search reaches `n - 1` past `next`: a run that lies
+        // across `next` starts before it and is missed by the first.
+        let first = self
+            .find_run_in(next, len, n)
+            .or_else(|| self.find_run_in(0, (next + n - 1).min(len), n))?;
         self.set_range(first, n);
         self.next = ((first + n) % len) as u32;
         Some(first)
@@ -1471,7 +1608,7 @@ impl HostHeap {
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
         let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.iter().copied().collect()
+        buffers.collect_all()
     }
 
     /// Up to `most` of the title slots that hold buffer views, from slot
@@ -1479,7 +1616,7 @@ impl HostHeap {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slots_from(&self, from: u32, most: usize) -> Vec<u32> {
         let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.range(from..).take(most).copied().collect()
+        buffers.collect_from(from, most)
     }
 
     /// How many title slots hold buffer views.
@@ -1510,7 +1647,7 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
-        if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
+        if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
             self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
         }
@@ -1554,12 +1691,17 @@ impl HostHeap {
             buffers.insert(index);
             true
         } else {
-            buffers.remove(&index)
+            buffers.remove(index)
         };
         if let Some(mirror) = &self.mirror {
             mirror.set_buffer(index, stride.is_some());
         }
-        if was {
+        // A slot the heap pass itself makes on this thread is one it is
+        // looking at now: naming it for the next pass would only make that
+        // pass look at every slot of a whole walk a second time (measured in
+        // larp: 70,149 of 72,800 found the same, 60-180 ms of a
+        // frame). A title write on another thread names its slot as before.
+        if was && !in_heap_pass() {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1966,7 +2108,7 @@ impl HostHeap {
             if made.get() != 0 {
                 #[cfg(feature = "diagnostics")]
                 {
-                    let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
+                    let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(index);
                     let was = made.get();
                     let what = || match view_at(was as u32, (was >> 32) as u32) {
                         _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
@@ -2638,6 +2780,11 @@ unsafe impl Sync for Shifts<ID3D12Resource> {}
 static SHIFTS_SET: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 impl<B> Shifts<B> {
+    #[cfg(test)]
+    pub(super) fn held_for_test(&self, index: u32) -> u8 {
+        self.held[index as usize].load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Over the table mapped at `card`, kept alive by `buffer`:
     /// `SLOT_STRIDES_COUNT` dwords of zero.
     fn new(buffer: B, card: *mut u32) -> Self {
@@ -4094,8 +4241,27 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    write_null(view, at, |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some());
+}
+
+/// [`null_for`] for a slot whose title object may already have been freed:
+/// the host resource the slot still holds says whether its view is a buffer.
+pub(super) fn null_for_retired(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, resource: &ID3D12Resource) {
+    write_null(view, at, |_| {
+        // SAFETY: the staging slot retains this host reference through the descriptor write.
+        unsafe { resource.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER }
+    });
+}
+
+// D3D12 descriptors are opaque. Observe the actual null UAV written by this thread.
+#[cfg(test)]
+thread_local! {
+    pub(super) static LAST_NULL_UAV: std::cell::Cell<Option<(usize, D3D12_UAV_DIMENSION)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn write_null(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, is_buffer: impl Fn(&usize) -> bool) {
     let Some(host) = host() else { return };
-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
         View::Unordered(r, _, desc) => (
@@ -4143,6 +4309,8 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             at,
         )
     };
+    #[cfg(test)]
+    LAST_NULL_UAV.set(Some((at.ptr, desc.ViewDimension)));
     crate::shows::wrote(at, None, "null");
 }
 
@@ -4377,5 +4545,107 @@ mod tests {
         assert_eq!(s.clear_range_count(3, 4), 1);
         assert_eq!(s.take(1), Some(3));
         assert_eq!(s.take(1), None);
+    }
+
+    #[test]
+    fn portable_layout_on_wine_and_radeon() {
+        assert!(super::probe_large_heap(false, false, None));
+        assert!(!super::probe_large_heap(false, true, None));
+        assert!(super::probe_large_heap(false, true, Some("1")));
+        assert!(!super::probe_large_heap(true, false, None));
+        assert!(!super::probe_large_heap(true, true, Some("1")));
+    }
+
+    #[test]
+    fn dynamic_slots_find_a_run_across_next() {
+        let mut s = DynamicSlots::new(128, 0);
+        assert_eq!(s.take(128), Some(0));
+        // [60, 70) free, given back in two parts, the search starting at 64.
+        assert_eq!(s.clear_range_count(60, 64), 4);
+        assert_eq!(s.clear_range_count(64, 70), 6);
+        s.next = 64;
+        assert_eq!(s.take(11), None);
+        assert_eq!(s.take(10), Some(60));
+        assert_eq!(s.next, 70);
+        assert_eq!(s.take(1), None);
+    }
+
+    #[test]
+    fn null_fill_bounds_preserve_sampler_fallbacks_and_cap_block() {
+        assert_eq!(null_fill_count(true, 128, 2048), 128);
+        assert_eq!(null_fill_count(true, 0, 2048), 0);
+        assert_eq!(null_fill_count(false, 1024, 131_072), 131_072);
+
+        assert_eq!(null_fill_block_size(0), 0);
+        assert_eq!(null_fill_block_size(128), 128);
+        assert_eq!(null_fill_block_size(2048), 2048);
+        assert_eq!(null_fill_block_size(1_000_000), 1 << 16);
+    }
+
+    #[test]
+    fn buffer_slot_bits_match_btreeset_ordering_and_mutations() {
+        let mut bits = BufferSlotBits::default();
+        let mut oracle = std::collections::BTreeSet::new();
+        for slot in [0u32, 63, 64, 65, 127, 128, 606_782, 64, 63, 1_000_000] {
+            assert_eq!(bits.insert(slot), oracle.insert(slot));
+        }
+        assert_eq!(bits.collect_all(), oracle.iter().copied().collect::<Vec<_>>());
+        for probe in [0, 1, 63, 64, 65, 999, 606_782, 1_000_000, 1_000_064] {
+            assert_eq!(bits.contains(probe), oracle.contains(&probe));
+        }
+        assert!(bits.remove(64));
+        assert!(oracle.remove(&64));
+        assert!(!bits.remove(64));
+        assert!(!oracle.remove(&64));
+        assert!(bits.remove(1_000_000));
+        assert!(oracle.remove(&1_000_000));
+        assert_eq!(bits.collect_all(), oracle.iter().copied().collect::<Vec<_>>());
+        assert!(!bits.contains(64));
+        assert!(!bits.contains(1_000_000));
+    }
+}
+
+thread_local! {
+    /// Whether this thread is inside the heap pass's walk of slots
+    /// (`crate::draw`), see [`HostHeap::note_buffer`].
+    static IN_HEAP_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread is inside the heap pass's walk of slots.
+fn in_heap_pass() -> bool {
+    IN_HEAP_PASS.with(std::cell::Cell::get)
+}
+
+/// Marks this thread as walking the heap pass's slots until dropped.
+pub(crate) struct HeapPassWalk;
+
+impl HeapPassWalk {
+    pub(crate) fn enter() -> Self {
+        IN_HEAP_PASS.with(|c| c.set(true));
+        Self
+    }
+}
+
+impl Drop for HeapPassWalk {
+    fn drop(&mut self) {
+        IN_HEAP_PASS.with(|c| c.set(false));
+    }
+}
+
+#[cfg(test)]
+mod heap_pass_tests {
+    use super::{HeapPassWalk, in_heap_pass};
+
+    #[test]
+    fn the_heap_pass_walk_marks_its_own_thread_until_it_is_dropped() {
+        assert!(!in_heap_pass());
+        {
+            let _walk = HeapPassWalk::enter();
+            assert!(in_heap_pass());
+            // A title thread writing a slot meanwhile is not in the pass.
+            let other = std::thread::spawn(in_heap_pass).join().unwrap();
+            assert!(!other);
+        }
+        assert!(!in_heap_pass());
     }
 }

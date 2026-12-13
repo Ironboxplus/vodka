@@ -27,7 +27,10 @@
 //! described: there is no derivation from title memory to fall back on.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Mutex, OnceLock};
 
 /// What describes a table bound by address.
@@ -257,10 +260,13 @@ struct Table {
 
 /// The persistent tables, by address, and by its index in the title's
 /// array each one's layout (0: no table there) and count of writes.
+#[repr(align(64))]
+struct AlignedU64(AtomicU64);
+
 struct Persistent {
     tables: Vec<Table>,
     layouts: Box<[u64]>,
-    writes: Box<[AtomicU64]>,
+    writes: Box<[AlignedU64]>,
     /// The first table's start and the last one's end.
     low: u64,
     high: u64,
@@ -310,7 +316,7 @@ fn persistent() -> Option<&'static Persistent> {
     }
     tables.sort_by_key(|t| t.start);
     let (low, high) = (tables.first().map_or(0, |t| t.start), tables.iter().map(|t| t.end).max().unwrap_or(0));
-    let writes = (0..count).map(|_| AtomicU64::new(0)).collect();
+    let writes = (0..count).map(|_| AlignedU64(AtomicU64::new(0))).collect();
     let p = PERSISTENT.get_or_init(|| Persistent { tables, layouts, writes, low, high });
     tracing::debug!(
         tables = p.tables.len(),
@@ -323,20 +329,20 @@ fn persistent() -> Option<&'static Persistent> {
 
 /// The count of writes into persistent table `i` so far.
 pub(crate) fn writes(i: u32) -> u64 {
-    PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
+    PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.0.load(Acquire))
 }
 
 /// The device is about to write the view descriptors `[dst, dst + len)`
 /// (bytes): in a rewrite of a global table, each persistent table they meet is
 /// kept from draws until the rewrite ends.
 pub(crate) fn will_write(dst: u64, len: u64) {
-    if !crate::list::tables_rewriting() {
+    if len == 0 || !crate::list::tables_rewriting() {
         return;
     }
     let Some(p) = persistent() else {
         return;
     };
-    let end = dst + len;
+    let end = dst.saturating_add(len);
     if end <= p.low || dst >= p.high {
         return;
     }
@@ -351,10 +357,13 @@ pub(crate) fn will_write(dst: u64, len: u64) {
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
 /// persistent table it meets has its count of writes moved.
 pub(crate) fn written(dst: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
     let Some(p) = PERSISTENT.get() else {
         return;
     };
-    let end = dst + len;
+    let end = dst.saturating_add(len);
     if end <= p.low || dst >= p.high {
         return;
     }
@@ -362,7 +371,7 @@ pub(crate) fn written(dst: u64, len: u64) {
     let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
     for t in p.tables[from..].iter().take_while(|t| t.start < end) {
         if t.end > dst {
-            p.writes[t.index as usize].fetch_add(1, Relaxed);
+            p.writes[t.index as usize].0.fetch_add(1, Release);
         }
     }
 }

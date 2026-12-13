@@ -246,7 +246,7 @@ pub(crate) fn label(text: String) {
 }
 
 /// The pipeline this thread is making ([`label`]).
-fn label_now() -> String {
+pub(super) fn label_now() -> String {
     LABEL.with(|l| l.borrow().clone())
 }
 
@@ -519,10 +519,31 @@ pub(crate) fn on_disk(name: &str) -> bool {
     std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
 }
 
+/// Keep the original allocation alive until the driver's creation call returns.
+/// Only disk entries include the cache header.
+enum CachedBlob {
+    Disk(Vec<u8>),
+    Pending(Arc<[u8]>),
+}
+
+impl CachedBlob {
+    fn from_disk(entry: Vec<u8>) -> Option<Self> {
+        validated_payload(&entry)?;
+        Some(Self::Disk(entry))
+    }
+
+    fn payload(&self) -> &[u8] {
+        match self {
+            Self::Disk(entry) => &entry[HEADER..],
+            Self::Pending(blob) => blob,
+        }
+    }
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>),
+    Blob(CachedBlob),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -532,7 +553,7 @@ enum Found {
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(blob.clone());
+        return Found::Blob(CachedBlob::Pending(blob.clone()));
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -541,11 +562,29 @@ fn read(name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => validated_payload(&bytes)
-            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload))),
+        Ok(bytes) => CachedBlob::from_disk(bytes).map_or(Found::Damaged, Found::Blob),
     };
     COUNTS.read.add(began.elapsed());
     found
+}
+
+/// The offline preparation hint needs a valid payload, not just a filename.
+/// Never use this as a substitute for driver validation when loading a PSO.
+pub(super) fn valid_payload(name: &str) -> bool {
+    // Check the file in place without building a second, resident PSO.
+    use std::io::Read;
+    let Some(dir) = entries() else { return false };
+    let Ok(mut file) = std::fs::File::open(path_of(dir, name)) else { return false };
+    let mut header = [0u8; HEADER];
+    if file.read_exact(&mut header).is_err() || &header[..8] != TAG {
+        return false;
+    }
+    let len = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    if len == 0 || file.metadata().ok().and_then(|m| m.len().checked_sub(HEADER as u64)) != Some(len) {
+        return false;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(file).is_ok() && hash.count() == len && header[16..] == hash.finalize().as_bytes()[..16]
 }
 
 /// A time measured many times: how many, the total and the longest, in
@@ -639,15 +678,35 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 
+/// Both a cached load and a fresh compilation can enter the driver compiler.
+/// Keep the guard inside the attempt so a refused load still takes the usual
+/// fresh path and only a successful creation can replace its blob.
+pub(super) struct Attempt<'a> {
+    name: &'a str,
+    pub(super) cached: Option<&'a [u8]>,
+}
+
+impl Attempt<'_> {
+    /// The descriptor and everything it references must outlive this call.
+    pub(super) unsafe fn create(
+        &self,
+        desc: larp_shader::emit::host::PipelineDesc<'_>,
+    ) -> windows::core::Result<ID3D12PipelineState> {
+        let mode = if self.cached.is_some() { "load" } else { "make" };
+        // SAFETY: the caller supplies a live descriptor for this attempt.
+        unsafe { super::host::compiler_guard::create(desc, self.name, mode) }
+    }
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
-/// if there is one, else (or if the host refuses it) by `create(None)`,
+/// if there is one, else (or if the host refuses it) by a fresh attempt,
 /// its blob then queued for the writer. Returned once made; queuing waits
 /// only on a pipeline worker while the writers' queue is full ([`queue`]),
 /// at most [`ROOM_PATIENCE`], and never on a title thread.
-pub(crate) fn pipeline(
+pub(super) fn pipeline(
     name: &str,
     kind: &str,
-    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl Fn(Attempt<'_>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     if pass_over_if_on_disk(kind, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
@@ -656,15 +715,16 @@ pub(crate) fn pipeline(
     let began = Instant::now();
     let (found, replace) = match read(name) {
         Found::Blob(blob) => {
+            let payload = blob.payload();
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Some(&blob))
+                create(Attempt { name, cached: Some(payload) })
             };
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
-                    COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
+                    COUNTS.blob_bytes[kind].fetch_add(payload.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
                         format!(
@@ -711,7 +771,7 @@ pub(crate) fn pipeline(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        create(Attempt { name, cached: None })?
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
@@ -1202,6 +1262,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cached_payload_borrows_the_original_storage() {
+        let data = b"driver bytes";
+        let mut entry = header(data).to_vec();
+        entry.extend_from_slice(data);
+        let original = entry[HEADER..].as_ptr();
+        let disk = CachedBlob::from_disk(entry).unwrap();
+        assert_eq!(disk.payload(), data);
+        assert_eq!(disk.payload().as_ptr(), original);
+
+        let queued = Arc::<[u8]>::from(data.as_slice());
+        let pending = CachedBlob::Pending(queued.clone());
+        assert_eq!(pending.payload().as_ptr(), queued.as_ptr());
+        drop(queued);
+        assert_eq!(pending.payload(), data);
+    }
+
+    #[test]
+    fn disk_blob_rejects_invalid_entries_before_exposing_bytes() {
+        let mut entry = header(b"x").to_vec();
+        entry.push(b'x');
+        for len in 0..entry.len() {
+            assert!(CachedBlob::from_disk(entry[..len].to_vec()).is_none());
+        }
+        assert!(CachedBlob::from_disk(header(b"").to_vec()).is_none());
+        for offset in [0, 8, 16, HEADER] {
+            let mut damaged = entry.clone();
+            damaged[offset] ^= 1;
+            assert!(CachedBlob::from_disk(damaged).is_none());
+        }
+        entry.push(0);
+        assert!(CachedBlob::from_disk(entry).is_none());
+    }
+
+    #[test]
     fn only_graphics_and_mesh_record_warm_manifest_names() {
         let _ = take_last_name();
         for kind in ["graphics", "mesh", "compute"] {
@@ -1279,7 +1373,16 @@ mod tests {
             };
             assert_eq!(validated_payload(&bytes), Some(expected));
             assert!(on_disk(name));
+            assert!(valid_payload(name));
+            if name == last {
+                // A stale index entry or a file with the right length is not enough.
+                let mut damaged = bytes;
+                damaged[HEADER] ^= 1;
+                std::fs::write(&path, damaged)?;
+                assert!(!valid_payload(name));
+            }
             std::fs::remove_file(path)?;
+            assert!(!valid_payload(name));
         }
         std::fs::remove_dir(dir.join("00"))?;
         std::fs::remove_dir(dir)?;

@@ -56,19 +56,21 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
-/// size from address 0.
-const SPAN: usize = 64 << 10;
+/// size from address 0. 1 KiB cuts false `CopyPending` cascades ~3x vs 4 KiB
+/// while keeping the stripe table (~2.8 MB) comfortably inside L3 cache.
+pub(super) const SPAN: usize = 1 << 10;
 
-/// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
-/// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
-/// upload heaps fall back to the copy queue regardless. Read once.
+/// `LARP_HEAP_DIRECT` (default ON on GPU upload heaps; opt out via `0`/`off`/`false`):
+/// whether the fed heap is requested in CPU-mapped card memory
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU upload heaps fall back
+/// to the copy queue regardless. Read once.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_DIRECT").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        })
+        !matches!(
+            std::env::var("LARP_HEAP_DIRECT").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+        )
     })
 }
 
@@ -147,6 +149,22 @@ impl Marks {
         }
     }
 
+    /// Whether any stripe overlapping `[from, to)` received a write in place
+    /// whose first viewer has not yet finished (`direct > finished`), so a
+    /// coalesced copy must not bridge a gap across it (neither while unsubmitted
+    /// nor while its viewer submission is still in flight on the GPU).
+    fn has_pending_direct(&self, from: usize, to: usize, finished: u64) -> bool {
+        if from >= to {
+            return false;
+        }
+        for s in stripes_of(from, to) {
+            if self.direct.get(s).is_none_or(|d| d.load(Relaxed) > finished) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// `[from, to)` queued for a copy: pending until a cut takes it.
     fn queued(&self, from: usize, to: usize) {
         for s in stripes_of(from, to) {
@@ -185,13 +203,46 @@ static CUT: AtomicU64 = AtomicU64::new(0);
 /// every write falls back to its queued copy instead.
 static EXECUTED: AtomicU64 = AtomicU64::new(0);
 
-/// Serializes the card-buffer memcpys of writes decided in place, in
-/// announcement order. P1 (#5707): concurrent `written` calls otherwise race
-/// each other's write-combining stores over overlapping ranges. Taken while
-/// the feed's lock is still held (so memcpy order matches decision order)
-/// and released after the bytes land and drain; never the reverse order
-/// (the feed's lock is never acquired while this is held).
-static WRITE_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// 16-way striped locks (64 KiB per stripe) serializing the card-buffer
+/// memcpys of writes decided in place, in announcement order (P1, #5707).
+/// Disjoint announcements stream over PCIe concurrently instead of stalling
+/// `FEED` on a single global mutex, while overlapping ranges share at least
+/// one stripe and always lock in ascending stripe index order (deadlock-free).
+const WRITE_STRIPES: usize = 16;
+const WRITE_STRIPE_SHIFT: usize = 16;
+
+#[repr(align(64))]
+struct WriteStripe(std::sync::Mutex<()>);
+
+static WRITE_ORDER: [WriteStripe; WRITE_STRIPES] =
+    [const { WriteStripe(std::sync::Mutex::new(())) }; WRITE_STRIPES];
+
+fn stripe_mask(base: usize, ranges: &[(usize, *mut u8, usize)]) -> u16 {
+    let mut mask = 0u16;
+    for &(_, dst, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        if len >= (WRITE_STRIPES << WRITE_STRIPE_SHIFT) {
+            return u16::MAX;
+        }
+        let off = (dst as usize).saturating_sub(base);
+        let first = off >> WRITE_STRIPE_SHIFT;
+        let last = off.saturating_add(len - 1) >> WRITE_STRIPE_SHIFT;
+        for s in first..=last {
+            mask |= 1u16 << (s & (WRITE_STRIPES - 1));
+        }
+        if mask == u16::MAX {
+            return u16::MAX;
+        }
+    }
+    mask
+}
+
+/// Held across the PCIe write-combining stores of an in-place announcement.
+pub(super) struct WriteOrderGuard {
+    _guards: [Option<std::sync::MutexGuard<'static, ()>>; WRITE_STRIPES],
+}
 
 /// Raised at each cut, under the feed's lock; writes in place decided under
 /// it are counted in [`WRITING`] by its parity until their bytes are written.
@@ -257,6 +308,13 @@ pub(super) fn wrote(from: usize, to: usize) {
     }
 }
 
+/// Whether any stripe in heap-relative `[from, to)` has an unfinished direct
+/// write (`direct > finished`). Under the feed's lock.
+pub(super) fn has_pending_direct(from: usize, to: usize) -> bool {
+    let Some(m) = MARKS.get() else { return false };
+    m.has_pending_direct(from, to, crate::host::finished())
+}
+
 /// Heap offsets `[from, to)` were queued for a copy. Under the feed's lock.
 pub(super) fn queued(from: usize, to: usize) {
     if let Some(m) = MARKS.get() {
@@ -275,7 +333,7 @@ pub(super) fn sent(ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
 /// `n` writes in place decided under the feed's lock (held): counted until
 /// their bytes are written ([`written`]); the epoch to give it.
 pub(super) fn writing(n: usize) -> u64 {
-    let epoch = EPOCH.load(Relaxed);
+    let epoch = EPOCH.load(Acquire);
     WRITING[(epoch & 1) as usize].fetch_add(n as u64, Release);
     epoch
 }
@@ -331,10 +389,19 @@ pub(super) fn bump_epoch_locked() -> u64 {
 }
 
 /// The card-buffer memcpy order of writes decided in place (P1, #5707):
-/// take while the feed's lock is still held, hold across the bytes landing
-/// and draining. Never acquire the feed's lock while this is held.
-pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
-    WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+/// take the touched 64 KiB stripe locks in ascending index order while the
+/// feed's lock is still held, hold across the bytes landing and draining.
+/// Never acquire the feed's lock while this is held.
+pub(super) fn write_order_for(base: usize, ranges: &[(usize, *mut u8, usize)]) -> WriteOrderGuard {
+    let mask = stripe_mask(base, ranges);
+    let mut guards: [Option<std::sync::MutexGuard<'static, ()>>; WRITE_STRIPES] =
+        [const { None }; WRITE_STRIPES];
+    for (i, slot) in guards.iter_mut().enumerate() {
+        if (mask >> i) & 1 != 0 {
+            *slot = Some(WRITE_ORDER[i].0.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+    WriteOrderGuard { _guards: guards }
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
@@ -528,5 +595,19 @@ mod tests {
         // Leave no trace: close the second cut's window again.
         super::executed(super::CUT.load(Relaxed));
         assert!(!super::post_cut());
+    }
+
+    #[test]
+    fn has_pending_direct_tracks_unfinished_writes() {
+        let m = Marks::new(4 * SPAN);
+        assert!(!m.has_pending_direct(0, 4 * SPAN, 5));
+        // Written with cut=5 -> first viewer is submission 6.
+        m.wrote(SPAN + 16, SPAN + 64, 5);
+        assert!(!m.has_pending_direct(0, SPAN, 5));
+        assert!(m.has_pending_direct(SPAN, 2 * SPAN, 5));
+        assert!(m.has_pending_direct(0, 3 * SPAN, 5));
+        assert!(!m.has_pending_direct(2 * SPAN, 4 * SPAN, 5));
+        // Once submission 6 has finished (finished=6), bridging is safe again.
+        assert!(!m.has_pending_direct(0, 4 * SPAN, 6));
     }
 }

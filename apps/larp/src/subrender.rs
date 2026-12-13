@@ -741,9 +741,23 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for, else `most` (except on `<=16` logical
+/// CPUs with deferred thin lists active, where keeping the title's native 5
+/// workers leaves hardware async compute enabled and avoids SMT oversubscription).
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
+        let defer_off = matches!(
+            std::env::var("LARP_DEFER_LISTS").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+        );
+        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+        if !defer_off && cpus <= 16 {
+            tracing::info!(
+                cpus,
+                "recording threads: keeping title's native {BUILT} workers on <=16T CPU with deferred lists so hardware async compute stays enabled (override with LARP_SUBRENDER_WORKERS=6..8)"
+            );
+            return None;
+        }
         return (most > BUILT).then_some(most);
     };
     match text.trim().parse::<usize>() {

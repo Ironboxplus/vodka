@@ -69,20 +69,39 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
     let words = code.len() / 4;
-    let mut slot = vec![u32::MAX; words];
+    // Straight-line decoding never revisits an offset. Only a branch needs
+    // the visited index, and unused trailing words need no slots.
+    let mut slot = Vec::<u32>::new();
     let mut list: Vec<Instruction> = Vec::with_capacity((words / 2).min(4096));
     let mut pending = vec![0usize];
     while let Some(mut offset) = pending.pop() {
-        while offset >= code.len() || slot[offset / 4] == u32::MAX {
+        while slot.get(offset / 4).is_none_or(|&id| id == u32::MAX) {
             let inst = instruction(code, offset)?;
             let next = offset + 4 * inst.words.len();
             let flow = control(&inst, code.len(), |at| {
+                if slot.is_empty() {
+                    // The first branch can be a compiler-generated far jump.
+                    return list.iter().rev().find(|i| i.offset < at);
+                }
                 let end = at.div_ceil(4).min(slot.len());
                 (0..end)
                     .rev()
                     .find_map(|idx| (slot[idx] != u32::MAX).then(|| &list[slot[idx] as usize]))
             })?;
-            slot[offset / 4] = list.len() as u32;
+            if slot.is_empty() && matches!(flow, Flow::Jump(_) | Flow::Branch(_)) {
+                // A back edge can target any instruction in the prefix.
+                slot.resize((offset / 4 + 1).max(1024).min(words), u32::MAX);
+                for (i, item) in list.iter().enumerate() {
+                    slot[item.offset / 4] = i as u32;
+                }
+            }
+            if !slot.is_empty() {
+                let index = offset / 4;
+                if index >= slot.len() {
+                    slot.resize((slot.len() * 2).max(index + 1).min(words), u32::MAX);
+                }
+                slot[index] = list.len() as u32;
+            }
             list.push(inst);
             match flow {
                 Flow::Next => offset = next,
@@ -94,6 +113,9 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
                 }
             }
         }
+    }
+    if slot.is_empty() {
+        return Ok(list);
     }
     list.sort_unstable_by_key(|i| i.offset);
     if let Some(w) = list
@@ -212,7 +234,12 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         // Literal constant, SDWA, DPP16, DPP8, DPP8 with fetch-inactive.
         let extra = usize::from(matches!(src0, 0xFF | 0xF9 | 0xFA | 0xE9 | 0xEA));
         match w >> 25 {
-            0x3F => (Encoding::Vop1, (w >> 9) & 0xFF, 1 + extra),
+            0x3F => {
+                let opcode = (w >> 9) & 0xFF;
+                // v_nop, v_pipeflush and v_clrexcp ignore SRC0.
+                let len = if matches!(opcode, 0x00 | 0x1b | 0x41) { 1 } else { 1 + extra };
+                (Encoding::Vop1, opcode, len)
+            }
             0x3E => (Encoding::Vopc, (w >> 17) & 0xFF, 1 + extra),
             op => {
                 let mk_ak = name(Encoding::Vop2, op as u16).is_some_and(|n| {
@@ -370,6 +397,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn operandless_vop1_keeps_the_next_instruction() {
+        for opcode in [0, 0x1b, 0x41] {
+            for src in 0..512 {
+                let words = [0x7e00_0000u32 | (opcode << 9) | src, 0xbf81_0000];
+                let code = words.map(u32::to_le_bytes).concat();
+                let decoded = decode(&code).expect("two instructions");
+                assert_eq!(decoded.len(), 2);
+                assert_eq!((decoded[1].offset, decoded[1].name()), (4, Some("s_endpgm")));
+            }
+        }
+        let code = [0x7e00_02ffu32, 123, 0xbf81_0000].map(u32::to_le_bytes).concat();
+        assert_eq!(decode(&code).unwrap()[1].offset, 8);
+    }
+
+    #[test]
+    fn vop3_cmpx_writes_exec_in_either_wave_size() {
+        let code = [0xd411_0005u32, 0x0001_e501, 0xbf81_0000].map(u32::to_le_bytes).concat();
+        let decoded = decode(&code).unwrap();
+        assert_eq!(decoded[0].name(), Some("v_cmpx_lt_f32"));
+        for (wave64, dwords) in [(false, 1), (true, 2)] {
+            let Fields::Valu(v) = decoded[0].fields(wave64) else { panic!("expected a VALU instruction") };
+            assert_eq!(v.dst, Some(Operand::Scalar { code: 126, dwords }));
+        }
+    }
+
+    #[test]
     fn opcode_lut_matches_binary_search_for_all_encodings() {
         use opcodes as t;
         let check = |enc: Encoding, table: &[(u16, &'static str)], max_op: u16| {
@@ -463,6 +516,46 @@ mod tests {
         assert_eq!(list[0].name(), Some("s_cbranch_scc1"));
         assert_eq!(list[2].name(), Some("s_endpgm"));
         assert_eq!(list[4].name(), Some("s_endpgm"));
+    }
+
+    #[test]
+    fn first_jump_can_look_back_before_the_index_exists() {
+        // The compiler's PC-relative jump skips word 5. The back edge
+        // targets the prefix decoded before the first jump.
+        let words = [
+            0xbe80_1f00u32, // s_getpc_b64 s[0:1]
+            0x8000_ff00,    // s_add_u32 s0, s0, 20
+            20,
+            0x8201_8001,    // s_addc_u32 s1, s1, 0
+            0xbe80_2000,    // s_setpc_b64 s[0:1]
+            0xbf81_0000,
+            0xbf84_fff9,    // s_cbranch_scc0 to word 0
+            0xbf81_0000,
+        ];
+        let decoded = decode(&words.map(u32::to_le_bytes).concat()).unwrap();
+        assert_eq!(
+            decoded.iter().map(|inst| inst.offset).collect::<Vec<_>>(),
+            [0, 4, 12, 16, 24, 28]
+        );
+    }
+
+    #[test]
+    fn decode_fills_reachable_holes_and_ignores_a_trailing_payload() {
+        // Jump ahead, then branch back into a gap. The back edge to the first
+        // instruction must terminate, and the unreachable middle stays absent.
+        let mut words = vec![0u32; 4099];
+        words[0] = 0xbf82_0fff; // s_branch to word 4096
+        words[2] = 0xbf82_fffd; // s_branch to word 0
+        words[4096] = 0xbf84_f001; // s_cbranch_scc0 to word 2
+        words[4097] = 0xbf81_0000; // s_endpgm
+        let mut code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let decoded = decode(&code).unwrap();
+        assert_eq!(
+            decoded.iter().map(|inst| inst.offset).collect::<Vec<_>>(),
+            [0, 8, 16384, 16388]
+        );
+        code.resize(code.len() + 32 * 1024, 0xff);
+        assert_eq!(decode(&code).unwrap(), decoded);
     }
 
     #[test]

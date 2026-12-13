@@ -30,6 +30,7 @@ pub mod nvprofile;
 mod pix;
 mod made;
 mod heaps;
+mod refill;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
@@ -59,6 +60,7 @@ pub mod framewarp;
 pub mod rr;
 pub(crate) mod mip_bias;
 pub mod ffx;
+mod fgwires;
 pub mod fsr;
 pub mod xess;
 pub mod xefg;
@@ -125,6 +127,7 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
+pub mod texjobs;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
@@ -143,9 +146,9 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    alt_enter, ask_display_mode, display_mode_status, on_background_thread, on_every_report,
-    on_failure, on_frame_thread, set_frame_threads,
-    on_report, on_window_input, window_input,
+    alt_enter, ask_display_mode, closes_game_window, display_mode_status, on_background_thread,
+    on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
+    set_frame_threads, window_input,
 };
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

@@ -184,6 +184,8 @@ struct Lines {
     /// By line: the buffer from that line to the heap's end. Made at the
     /// first view that needs the line and kept while the copy stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
+    /// Lock-free count of placed alias buffers in [`Self::made`].
+    made_count: std::sync::atomic::AtomicUsize,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -830,24 +832,35 @@ fn take_stored(held: &mut [u8], now: &[u8], from: usize, failed: &[(usize, usize
 static STORED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// `[from, to)` without the ranges of `skip`, in order.
-pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+pub(crate) fn outside(from: usize, to: usize, skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    outside_ranges(&[(from, to)], skip)
+}
+
+// Tequila v0.2.0 (#641). `cut` returns disjoint requests in address order,
+// so a pending write need only be sorted once and retired at its right edge.
+fn outside_ranges(ranges: &[(usize, usize)], mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
-    let mut out = Vec::new();
-    let mut at = from;
-    for (a, b) in skip {
-        if b <= at {
-            continue;
+    let mut pending = skip.as_slice();
+    let mut out = Vec::with_capacity(ranges.len());
+    for &(from, to) in ranges {
+        let mut at = from;
+        while let Some(&(a, b)) = pending.first() {
+            if a >= to {
+                break;
+            }
+            if a > at {
+                out.push((at, a));
+            }
+            at = at.max(b);
+            if b > to {
+                // The same write may also cover the next request.
+                break;
+            }
+            pending = &pending[1..];
         }
-        if a >= to {
-            break;
+        if at < to {
+            out.push((at, to));
         }
-        if a > at {
-            out.push((at, a));
-        }
-        at = at.max(b);
-    }
-    if at < to {
-        out.push((at, to));
     }
     out
 }
@@ -2040,10 +2053,11 @@ pub(crate) fn let_go_idle() {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let available = crate::host::sample_shadow_ram(!map.is_empty());
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let idle_ms = crate::host::ram_idle_ms(available);
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -2484,7 +2498,13 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped });
+        shadow.lines = Some(Lines {
+            heap,
+            bytes: size,
+            made: Mutex::new(Vec::new()),
+            made_count: std::sync::atomic::AtomicUsize::new(0),
+            mapped,
+        });
         Some(shadow)
     }
 
@@ -2564,7 +2584,20 @@ impl Shadow {
             lines.bytes >> 20
         );
         made.push((k, buffer.clone()));
+        lines.made_count.fetch_add(1, Ordering::Release);
         Some((buffer, offset - from, bytes))
+    }
+
+    /// All placed typed-view alias buffers currently created over this shadow's
+    /// heap (`Lines::made`), for scoped `D3D12_RESOURCE_BARRIER_TYPE_ALIASING`.
+    pub(crate) fn alias_buffers(&self) -> Vec<ID3D12Resource> {
+        let Some(lines) = self.lines.as_ref() else {
+            return Vec::new();
+        };
+        if lines.made_count.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        lines.made.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, b)| b.clone()).collect()
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
@@ -3683,8 +3716,10 @@ impl Shadow {
         let (Some(&(from, _)), Some(&(_, to))) = (ranges.first(), ranges.last()) else {
             return (0, 0, 0);
         };
+        let count = ranges.len();
+        let asked: usize = ranges.iter().map(|r| r.1 - r.0).sum();
         let busy = self.busy(from, to);
-        let free: Vec<(usize, usize)> = ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
+        let free = if busy.is_empty() { ranges } else { outside_ranges(&ranges, busy) };
         let mut copied = 0;
         for &(lo, hi) in &free {
             // Final ranges there (`crate::finals`): taken once per
@@ -3705,9 +3740,8 @@ impl Shadow {
                 copied += self.copy(a, b);
             }
         }
-        let asked: usize = ranges.iter().map(|r| r.1 - r.0).sum();
         let free_bytes: usize = free.iter().map(|r| r.1 - r.0).sum();
-        (ranges.len(), copied, asked - free_bytes)
+        (count, copied, asked - free_bytes)
     }
 
     /// `ranges` of title memory cut to the buffer, in order, those that
@@ -4009,7 +4043,7 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// thread until its next ask no answer meets ([`found`]): at most [`KEPT`]
 /// copies, with a thread that asks no more.
 ///
-/// Why the span answers alike ([`holding_span`]): the buffer that holds an
+/// Why the span answers alike ([`holding_entry`]): the buffer that holds an
 /// ask is the first, going down from the ask's address among the buffers
 /// that start at or below it, that ends at or past the ask's end. From
 /// `from` to `until` the buffers that start at or below the address are the
@@ -4725,30 +4759,30 @@ pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Some(hit);
     }
-    // Fast read-lock lookup returning the full `holding_span` when already materialized.
+    // Fast read-lock lookup returning the full span when already materialized.
     {
         let map = buffers();
-        if let Some((key, from, until)) = holding_span(&map, address, end) {
-            let entry = &map[&key];
-            if let Some(shadow) = &entry.shadow {
-                if entry.object.is_none() {
-                    if shadow.fed {
-                        #[cfg(feature = "diagnostics")]
-                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
-                        keep(Kept {
-                            opened: OPENED.load(Ordering::Acquire),
-                            from,
-                            until,
-                            end: entry.end,
-                            copy: std::rc::Rc::new(shadow.clone()),
-                        });
-                    }
-                    note_small(shadow);
-                    return Some((shadow.clone(), from, until, entry.end));
+        if let Some((_key, entry, from)) = holding_entry(&map, address, end)
+            && let Some(shadow) = &entry.shadow
+        {
+            if entry.object.is_none() {
+                let until = next_start(&map, address);
+                if shadow.fed {
+                    #[cfg(feature = "diagnostics")]
+                    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                    keep(Kept {
+                        opened: OPENED.load(Ordering::Acquire),
+                        from,
+                        until,
+                        end: entry.end,
+                        copy: std::rc::Rc::new(shadow.clone()),
+                    });
                 }
-                if let Some(object) = &entry.object && object.in_class() {
-                    return Some((shadow.clone(), address, address.saturating_add(1), end));
-                }
+                note_small(shadow);
+                return Some((shadow.clone(), from, until, entry.end));
+            }
+            if let Some(object) = &entry.object && object.in_class() {
+                return Some((shadow.clone(), address, address.saturating_add(1), end));
             }
         }
     }
@@ -4898,26 +4932,26 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
         .min_by_key(|&(start, end)| (start, std::cmp::Reverse(end)))
 }
 
-/// [`holding`], with the span of addresses whose asks ending at or below
-/// the holder's end find the same holder while the table is as it is
-/// ([`Kept`]): from the start of the first buffer at or below `address`, or
-/// the furthest end of the buffers passed over if that is higher, up to the
-/// start of the next buffer above `address`.
-fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
+/// Like [`holding`], also returning `&entry` and the lower bound `from` of its
+/// uniform span without a second tree lookup.
+fn holding_entry(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), &Entry, u64)> {
     let mut from = None;
     let mut passed = 0;
     for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
         let from = *from.get_or_insert(k.0);
         if e.end >= end {
-            let until = map
-                .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
-                .next()
-                .map_or(u64::MAX, |(k, _)| k.0);
-            return Some((*k, from.max(passed), until));
+            return Some((*k, e, from.max(passed)));
         }
         passed = passed.max(e.end);
     }
     None
+}
+
+/// Start address of the first buffer registered strictly above `address` (or `u64::MAX`).
+fn next_start(map: &Buffers, address: u64) -> u64 {
+    map.range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
+        .next()
+        .map_or(u64::MAX, |(k, _)| k.0)
 }
 
 /// The bytes from `base` a buffer view described as `[base, base + width)`
@@ -4942,6 +4976,9 @@ pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
         return width;
     }
     let Some(end) = base.checked_add(width) else { return width };
+    if crate::pieces::holds(base, width) {
+        return width;
+    }
     // (A kept answer: a registered buffer holds it.)
     if kept(base, end, |_| ()).is_some() {
         return width;
@@ -5204,15 +5241,15 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         // to make is decided there.
         let (key, seen, plan) = {
             let map = buffers();
-            let Some((key, from, until)) = holding_span(&map, address, end) else {
+            let Some((key, entry, from)) = holding_entry(&map, address, end) else {
                 return missed(map, address, end, len);
             };
-            let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
                 // The fed heap, which is no buffer object's: its copy stands
                 // until the table is opened, and the thread keeps the answer
                 // (under the read lock: the count is the table's as read).
                 if entry.object.is_none() && shadow.fed {
+                    let until = next_start(&map, address);
                     #[cfg(feature = "diagnostics")]
                     KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
                     keep(Kept {
@@ -5401,6 +5438,51 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
     filled
 }
 
+/// A new mirror always needs its CPU side. A promotion already has a
+/// usable mirror, so reserve its card side first or keep the old copy.
+/// A RAM refusal never enters `card_for`, charges VRAM or marks a spill
+/// for the per-frame mover to retry.
+fn mirror_buffers<H, C>(
+    card_only: bool,
+    ram_ok: bool,
+    make_host: impl FnOnce() -> Option<H>,
+    make_card: impl FnOnce() -> Option<C>,
+    undo_card_charge: impl FnOnce(),
+) -> Option<(H, Option<C>)> {
+    let try_card = || if ram_ok { make_card() } else { None };
+    if !card_only {
+        return Some((make_host()?, try_card()));
+    }
+    let card = try_card()?;
+    let Some(host) = make_host() else {
+        undo_card_charge();
+        return None;
+    };
+    Some((host, Some(card)))
+}
+
+#[test]
+fn host_ram_floor_keeps_required_buffers_and_skips_promotion_work() {
+    let no_card = || -> Option<()> { panic!("attempted card allocation") };
+    let no_undo = || panic!("no charge to undo");
+    let first = mirror_buffers(false, false, || Some(42), no_card, no_undo);
+    assert_eq!(first, Some((42, None)));
+    let no_host = || -> Option<u32> { panic!("reallocated an existing host mirror") };
+    assert_eq!(mirror_buffers(true, false, no_host, no_card, no_undo), None);
+    assert_eq!(mirror_buffers(false, true, || None::<u32>, no_card, no_undo), None);
+    assert_eq!(mirror_buffers(false, true, || Some(42), || Some(7), no_undo), Some((42, Some(7))));
+}
+
+#[test]
+fn host_ram_floor_preserves_promotion_rollback_and_card_budget_fallback() {
+    let mut rolled_back = false;
+    let failed = mirror_buffers(true, true, || None::<u32>, || Some(7), || rolled_back = true);
+    assert_eq!(failed, None);
+    assert!(rolled_back);
+    let spilled = mirror_buffers(false, true, || Some(42), || None::<u32>, || panic!("no charge"));
+    assert_eq!(spilled, Some((42, None)));
+}
+
 /// A mirrored copy of the title buffer `[start, start + len)`: a buffer in
 /// the PC's memory of its size on 64 KiB (views ending in the buffer's last
 /// 256 bytes fit; shaders write some buffers, so not upload memory), and,
@@ -5410,31 +5492,32 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
     let host = host()?;
     let mut spilled = false;
-    let mut on_card = None;
-    if card_only {
-        // If placement fails, the caller still has a usable system shadow.
-        on_card = Some(card_for(size, &mut spilled)?);
-    }
     let mut slab = None;
-    let placed = crate::ownedslab::shadow_buffer(size, true).and_then(|(buffer, place)| {
-        let mut data = std::ptr::null_mut();
-        // SAFETY: a fresh resource placed in the CPU-visible WRITE_BACK
-        // pool. A failed mapping drops the resource and its slab charge.
-        unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
-        if data.is_null() {
-            return None;
-        }
-        slab = Some(place);
-        Some((buffer, data.cast::<u8>()))
-    });
-    let Some((buffer, data)) = placed.or_else(|| host.shared_buffer(crate::hostmem::Pool::Copies, size)) else {
-        if on_card.is_some() {
-            CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        }
-        return None;
+    let make_host = || {
+        let placed = crate::ownedslab::shadow_buffer(size, true).and_then(|(buffer, place)| {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: a fresh resource placed in the CPU-visible WRITE_BACK
+            // pool. A failed mapping drops the resource and its slab charge.
+            unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+            if data.is_null() {
+                return None;
+            }
+            slab = Some(place);
+            Some((buffer, data.cast::<u8>()))
+        });
+        placed.or_else(|| host.shared_buffer(crate::hostmem::Pool::Copies, size))
     };
+    let ((buffer, data), on_card) = mirror_buffers(
+        card_only,
+        crate::host::shadow_ram_ok(),
+        make_host,
+        || card_for(size, &mut spilled),
+        || {
+            CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        },
+    )?;
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
-    let (buffer, card) = match on_card.or_else(|| card_for(size, &mut spilled)) {
+    let (buffer, card) = match on_card {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
             tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a buffer's is in the card's memory");
@@ -5759,6 +5842,7 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
         // lines, never the copy (as the fed heap's: no undefined bytes).
         bytes: size,
         made: Mutex::new(Vec::new()),
+        made_count: std::sync::atomic::AtomicUsize::new(0),
         // Not the fed heap: never written in place by `LARP_HEAP_DIRECT`.
         mapped: 0,
     };
@@ -6193,6 +6277,18 @@ mod card_dirty_tests {
 #[cfg(test)]
 mod taken_memory_tests {
     use super::*;
+
+    #[test]
+    fn outside_ranges_keeps_writes_across_gaps_and_skips_nested_writes() {
+        let ranges = [(2, 5), (8, 10), (12, 20), (21, 24), (30, 36)];
+        let busy = vec![(31, 33), (8, 9), (3, 14), (20, 21), (15, 17), (16, 19), (23, 30), (0, 2)];
+        assert_eq!(
+            outside_ranges(&ranges, busy),
+            [(2, 3), (14, 15), (19, 20), (21, 23), (30, 31), (33, 36)]
+        );
+        assert_eq!(outside_ranges(&ranges, vec![]), ranges);
+        assert!(outside_ranges(&ranges, vec![(0, 40)]).is_empty());
+    }
 
     #[test]
     fn clip_window_to_gap_keeps_the_ask_covered_or_refuses_it() {
@@ -6819,5 +6915,39 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn holding_entry_bounds_exclude_overlapping_shorter_buffers() {
+        use crate::shadow::{Buffers, Entry, holding_entry, next_start};
+        let entry = |end| Entry {
+            end,
+            taken: false,
+            upload: false,
+            object: None,
+            shadow: None,
+        };
+        let mut map = Buffers::new();
+        map.insert((0x1000, 1), entry(0x5000));
+        map.insert((0x2000, 2), entry(0x3000));
+        map.insert((0x4000, 3), entry(0x4800));
+        map.insert((0x6000, 4), entry(0x7000));
+
+        for (addr, expected) in [
+            (0x0500, None),
+            (0x1000, Some((1, 0x1000, 0x2000))),
+            (0x2500, Some((2, 0x2000, 0x4000))),
+            (0x3200, Some((1, 0x3000, 0x4000))),
+            (0x4100, Some((3, 0x4000, 0x6000))),
+            (0x4900, Some((1, 0x4800, 0x6000))),
+            (0x5000, None),
+            (0x6200, Some((4, 0x6000, u64::MAX))),
+        ] {
+            let actual = holding_entry(&map, addr, addr + 0x100).map(|(key, entry, from)| {
+                assert!(std::ptr::eq(entry, &map[&key]));
+                (key.1, from, next_start(&map, addr))
+            });
+            assert_eq!(actual, expected, "mismatch at {addr:#x}");
+        }
     }
 }

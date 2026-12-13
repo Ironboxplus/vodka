@@ -635,14 +635,27 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
-/// its high bits in [`SHAPE_INDEX`].
+/// its high bits in [`SHAPE_INDEX`]. Processes 64-bit word pairs across two
+/// independent accumulators to expose ILP across the 28-dword shape.
+#[inline]
 fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
+    const K0: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K1: u64 = 0xBF58_476D_1CE4_E5B9;
+    let mut h0 = u64::from(shape.0).wrapping_mul(K0) ^ 0x517C_C1B7_2722_0A95;
+    let mut h1 = 0x94D0_49BB_1331_11EB_u64;
+    let mut i = 0;
+    while i < 14 {
+        let w0 = u64::from(shape.1[i]) | (u64::from(shape.1[i + 1]) << 32);
+        let w1 = u64::from(shape.2[i]) | (u64::from(shape.2[i + 1]) << 32);
+        h0 = (h0 ^ w0).wrapping_mul(K0);
+        h1 = (h1 ^ w1).wrapping_mul(K1);
+        h0 ^= h0 >> 29;
+        h1 ^= h1 >> 31;
+        i += 2;
     }
-    h
+    let mut h = h0 ^ h1.rotate_left(17);
+    h = (h ^ (h >> 30)).wrapping_mul(K1);
+    h ^ (h >> 27)
 }
 
 /// Bits of a [`SHAPE_INDEX`] entry that hold `index + 1` (up to [`SHAPES`],
@@ -715,30 +728,43 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The number of `shape` ([`Views::shape`]): from the thread's own list
-/// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
-/// only for a shape that has none yet.
-fn shape_number(shape: Shape) -> Option<u32> {
-    #[cfg(feature = "diagnostics")]
-    let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let h = shape_hash(&shape);
+#[inline]
+fn shape_tls_get(shape: &Shape, h: u64) -> Option<u32> {
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
-    let known = SHAPE_NUMBERS.with_borrow_mut(|kept| {
+    SHAPE_NUMBERS.with_borrow_mut(|kept| {
         let ways = kept.get_mut(set)?;
-        if let Some(c) = &ways[0] && c.hash == h && c.shape == shape {
+        if let Some(c) = &ways[0] && c.hash == h && &c.shape == shape {
             return Some(c.number);
         }
-        if let Some(c) = &ways[1] && c.hash == h && c.shape == shape {
+        if let Some(c) = &ways[1] && c.hash == h && &c.shape == shape {
             let number = c.number;
             ways.swap(0, 1);
             return Some(number);
         }
         None
+    })
+}
+
+#[inline]
+fn shape_tls_put(shape: Shape, h: u64, n: u32) {
+    let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
+    SHAPE_NUMBERS.with_borrow_mut(|kept| {
+        if kept.is_empty() {
+            kept.resize_with(SHAPE_NUMBERS_SETS, || [None, None]);
+        }
+        let ways = &mut kept[set];
+        ways[1] = ways[0].take();
+        ways[0] = Some(CachedShape { hash: h, number: n, shape });
     });
-    if known.is_some() {
+}
+
+fn shape_number_hashed(shape: Shape, h: u64) -> Option<u32> {
+    #[cfg(feature = "diagnostics")]
+    let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(known) = shape_tls_get(&shape, h) {
         #[cfg(feature = "diagnostics")]
         had(0);
-        return known;
+        return Some(known);
     }
     let n = match shape_indexed(&shape, h) {
         Ok(n) => {
@@ -752,14 +778,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
             VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
         }
     };
-    SHAPE_NUMBERS.with_borrow_mut(|kept| {
-        if kept.is_empty() {
-            kept.resize_with(SHAPE_NUMBERS_SETS, || [None, None]);
-        }
-        let ways = &mut kept[set];
-        ways[1] = ways[0].take();
-        ways[0] = Some(CachedShape { hash: h, number: n, shape });
-    });
+    shape_tls_put(shape, h, n);
     Some(n)
 }
 
@@ -984,30 +1003,53 @@ fn words_for(mut view: View) -> [u32; 2] {
             *resource = crate::resource::placed_desc_key(resource);
             *desc = normalize_placed_desc(*unordered, desc);
             let (shape, address) = shape_of(*unordered, resource, desc);
+            let h = shape_hash(&shape);
             if crate::mips::is_handle(address)
-                && let Some(shape) = shape_number(shape)
+                && let Some(shape) = shape_number_hashed(shape, h)
             {
                 return mip_words(shape, address);
             }
             if address >> PLACED_ADDRESS_BITS == 0 {
-                if !crate::mips::is_handle(address)
-                    && resource[0] == 1
-                    && setnames::enabled()
-                {
-                    let len = (u64::from(resource[4]) | u64::from(resource[5]) << 32).max(1);
-                    let hash = shape_hash(&shape);
-                    if shape_indexed(&shape, hash).is_err()
-                        && crate::regions::in_graphics_heap(address as usize, address.saturating_add(len) as usize)
-                        && !setnames::recurring(hash)
-                        && let Some(name) = setnames::name(&view)
-                    {
-                        return placed_words(setnames::FRAMED_SHAPE, name);
-                    }
-                }
-                if let Some(shape) = shape_number(shape) {
+                if let Some(n) = shape_tls_get(&shape, h) {
                     #[cfg(feature = "diagnostics")]
-                    NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return placed_words(shape, address);
+                    {
+                        SHAPES_NUMBERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    return placed_words(n, address);
+                }
+                match shape_indexed(&shape, h) {
+                    Ok(n) => {
+                        shape_tls_put(shape, h, n);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            SHAPES_NUMBERED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        return placed_words(n, address);
+                    }
+                    Err(_) => {
+                        let is_buffer = resource[0] == 1;
+                        let len = (u64::from(resource[4]) | u64::from(resource[5]) << 32).max(1);
+                        if !crate::mips::is_handle(address)
+                            && is_buffer
+                            && setnames::enabled()
+                            && crate::regions::in_graphics_heap(address as usize, address.saturating_add(len) as usize)
+                            && !setnames::recurring(h)
+                            && let Some(name) = setnames::name(&view)
+                        {
+                            return placed_words(setnames::FRAMED_SHAPE, name);
+                        }
+                        if let Some(n) = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h) {
+                            shape_tls_put(shape, h, n);
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                SHAPES_NUMBERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            return placed_words(n, address);
+                        }
+                    }
                 }
             }
         }
@@ -2245,5 +2287,31 @@ mod placed_view_tests {
         assert!(!views.index.contains_key(&a) && !views.index.contains_key(&b));
         assert_eq!(first[0], third[0]);
         assert_ne!(first[1], third[1]);
+    }
+
+    #[test]
+    fn shape_hash_and_words_for_cache_repeated_placed_views() {
+        let mut s1 = (false, [0u32; 14], [0u32; 14]);
+        s1.1[0] = 1;
+        s1.1[4] = 256;
+        s1.2[1] = 4;
+        let mut s2 = s1;
+        s2.2[9] = 1;
+        assert_ne!(shape_hash(&s1), shape_hash(&s2));
+
+        let mut res = [0u32; 14];
+        res[0] = 4; // Texture2D shape (avoids buffer setnames path)
+        let mut desc = [0u32; 16];
+        desc[1] = 4;
+        desc[10] = 0x1000;
+        let w1 = words_for(View::Placed(false, res, desc));
+        desc[10] = 0x2000;
+        let w2 = words_for(View::Placed(false, res, desc));
+        // Same shape assigned to both views, served from TLS on the second call.
+        let (shape, _) = shape_of(false, &crate::resource::placed_desc_key(&res), &normalize_placed_desc(false, &desc));
+        let h = shape_hash(&shape);
+        let number = shape_tls_get(&shape, h).unwrap();
+        assert_eq!(w1, placed_words(number, 0x1000));
+        assert_eq!(w2, placed_words(number, 0x2000));
     }
 }

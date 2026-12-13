@@ -75,8 +75,10 @@ struct PSInput
 
 float4 main(PSInput input) : SV_Target0
 {
-    const uint tabA = ud[2].x;
-    const uint tabB = ud[2].y;
+    const uint uz   = ud[0].x; // #2811 USER_ZERO: dynamic row prevents NVIDIA stale root-constant bug
+    const uint4 r2  = ud[2u + uz];
+    const uint tabA = r2.x;
+    const uint tabB = r2.y;
     const float2 uv = input.uv;
 
     // Sample pre-pass CoC texture (table B + 0x60, s0 linear clamp).

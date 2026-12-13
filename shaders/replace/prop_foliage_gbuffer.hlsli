@@ -111,10 +111,13 @@ struct PSOutput
 
 PSOutput main(PSInput inp)
 {
-    const uint tabA       = ud[2].x;
-    const uint tabB       = ud[2].y;
-    const uint tabC       = ud[2].z;
-    const uint matByteOff = ud[3].z;
+    const uint uz         = ud[0].x; // #2811 USER_ZERO: dynamic row prevents NVIDIA stale root-constant bug
+    const uint4 row2      = ud[2u + uz];
+    const uint4 row3      = ud[3u + uz];
+    const uint tabA       = row2.x;
+    const uint tabB       = row2.y;
+    const uint tabC       = row2.z;
+    const uint matByteOff = row3.z;
 
     const float2 uv = inp.tc0.xy;
     const float faceSign = (inp.isFrontFace != 0u) ? 1.0f : -1.0f;

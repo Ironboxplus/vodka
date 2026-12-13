@@ -614,11 +614,21 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
     if allow_singletons {
         // A failed batch can leave uncovered ranges when it splits down
         // to individual pieces. Ask about those once for the submission.
+        let mut added = Vec::new();
+        let mut last_added: Option<(usize, usize)> = None;
         for (first, last) in pieces {
-            if !ahead_contains(&covered, first, last) && ask_kernel(first, last) {
-                covered.push((first, last));
-                merge_page_intervals(&mut covered);
+            let covered_new = last_added.is_some_and(|(a, b)| a <= first && last <= b);
+            if !covered_new && !ahead_contains(&covered, first, last) && ask_kernel(first, last) {
+                added.push((first, last));
+                last_added = Some(match last_added {
+                    Some((a, b)) if first <= b => (a, b.max(last)),
+                    _ => (first, last),
+                });
             }
+        }
+        if !added.is_empty() {
+            covered.extend(added);
+            merge_page_intervals(&mut covered);
         }
     }
     covered
@@ -2514,10 +2524,6 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     crate::finals::written(at, len, true);
     // Buffer objects of `crate::bufobj`'s class there leave it.
     crate::bufobj::layer_writes(at, len);
-    // Textures of the title's events (`crate::texevents`) there: what the
-    // card wrote through a view of the memory is in title memory only now,
-    // so they are counted and uploaded again, as for [`writing`].
-    crate::texevents::ours(at, len);
     let end = at.saturating_add(len);
     let _stripes = lock_block_stripes(at, end);
     let mut g = guards_mut();
@@ -2527,6 +2533,8 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     let r = write();
     drop(g);
     drop(_stripes);
+    // Notify texture consumers only after the bytes are in title memory.
+    crate::texevents::ours(at, len);
     // In the heap fed in the card's memory: the bytes go up to it too.
     crate::heapfeed::layer_wrote(at, len);
     r
@@ -2746,6 +2754,10 @@ fn install_gap() {
         const READ: usize = 0;
         const WRITE: usize = 1;
         if (what != READ && what != WRITE) || at < CHANGED[0].load(Relaxed) || at >= CHANGED[1].load(Relaxed) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // Clean published guarded blocks belong to `on_write`, not remap gaps.
+        if what == WRITE && PUBLISHED.all(at / BLOCK, at / BLOCK + 1) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let held = |s: &Spans| s.changes.iter().any(|c| c.1 <= at && at < c.2);

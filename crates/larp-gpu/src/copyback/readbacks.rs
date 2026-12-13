@@ -536,8 +536,20 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
+    // Scoped UAV barriers on the exact source card buffers instead of global UAV.
+    let mut uavs: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(copies.len());
+    let mut seen: Vec<usize> = Vec::with_capacity(copies.len());
+    for c in copies {
+        let raw = c.shadow.buffer.as_raw() as usize;
+        if !seen.contains(&raw) {
+            seen.push(raw);
+            uavs.push(crate::host::uav_barrier_for(&c.shadow.buffer));
+        }
+    }
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        if !uavs.is_empty() {
+            list.ResourceBarrier(&uavs);
+        }
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
