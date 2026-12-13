@@ -1823,16 +1823,18 @@ impl Module {
                 })
             })
             .collect();
-        let edge_uniform = |pred_b: usize| -> bool {
-            if !self.whole_quad.contains(&pred_b) || has_discard[pred_b] {
-                return false;
-            }
-            match self.blocks[pred_b].term {
-                Some(Term::Br(_)) => true,
-                Some(Term::CondBr(c, _, _)) => self.uniform_value(c, &uniform),
-                Some(Term::Ret) | None => false,
-            }
-        };
+        let uniform_exit: Vec<bool> = (0..self.blocks.len())
+            .map(|pred_b| {
+                if has_discard[pred_b] {
+                    return false;
+                }
+                match self.blocks[pred_b].term {
+                    Some(Term::Br(_)) => true,
+                    Some(Term::CondBr(c, _, _)) => self.uniform_value(c, &uniform),
+                    Some(Term::Ret) | None => false,
+                }
+            })
+            .collect();
         let mut changed = true;
         while changed {
             changed = false;
@@ -1840,7 +1842,7 @@ impl Module {
                 if self.whole_quad.contains(&b) || tree.preds[b].is_empty() {
                     continue;
                 }
-                if tree.preds[b].iter().all(|&p| edge_uniform(p)) {
+                if tree.preds[b].iter().all(|&p| uniform_exit[p] && self.whole_quad.contains(&p)) {
                     self.whole_quad.insert(b);
                     changed = true;
                 }
