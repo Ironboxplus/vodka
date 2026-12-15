@@ -1685,7 +1685,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
 /// Non-blocking snapshot of deferred-list recordings taken on the title thread
 /// for `LARP_SUBMIT_AHEAD` (`AheadKind::Thin`), keeping every `Arc<Recording>`
 /// alive until `larp-submit-ahead` finishes translating and detaching them.
-pub(super) struct Taken {
+pub(crate) struct Taken {
     slots: Vec<Option<Arc<Recording>>>,
 }
 
