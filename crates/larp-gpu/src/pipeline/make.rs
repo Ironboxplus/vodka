@@ -580,7 +580,7 @@ impl Pending {
             on_disk,
         );
         let skip = decision == super::manifest::Warm::Skip;
-        let record_root = |made: Option<&Arc<HostPipeline>>| {
+        let record_root = |made: Option<&HostPipeline>| {
             let is_quad = self.base.is_some();
             let mut stage_names = Vec::with_capacity(self.shaders.len());
             let mut hosts = Vec::with_capacity(self.shaders.len());

@@ -1326,8 +1326,8 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     }
     let kind = fixed_kind(kind, pool, len);
     let (heap, number, at) = take(device, kind, len)?;
-    crate::hostmem::piece(host_pool, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, pool: host_pool })
+    crate::hostmem::piece(pool, kind.place(), len);
+    Some(Tiles { heap, number, at, len, kind, pool })
 }
 
 /// The kind a chunk of `len` bytes for `pool` asked of `kind` is taken from: the card's
