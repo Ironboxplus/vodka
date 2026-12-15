@@ -1254,7 +1254,7 @@ impl Tiles {
 /// The geometry's chunk heaps ([`Kind::CardTiles`]): each one's number,
 /// free bytes and size, for the chunk moves (`crate::sparse` `moves`).
 pub(crate) fn tile_heaps() -> Vec<(usize, u64, u64)> {
-    pools()[Kind::CardTiles as usize]
+    pool(Kind::CardTiles)
         .heaps
         .iter()
         .enumerate()
@@ -1268,7 +1268,7 @@ pub(crate) fn tile_heaps() -> Vec<(usize, u64, u64)> {
 /// room; `None` where none has. Never a new heap: a move is to empty heaps,
 /// not to make them.
 pub(crate) fn tiles_fuller(
-    pool: crate::hostmem::Pool,
+    host_pool: crate::hostmem::Pool,
     len: u64,
     from_heap: usize,
     than_free: u64,
@@ -1278,8 +1278,7 @@ pub(crate) fn tiles_fuller(
     }
     let kind = Kind::CardTiles;
     let (heap, number, at) = {
-        let mut pools = pools();
-        let p = &mut pools[kind as usize];
+        let mut p = pool(kind);
         let limit = p
             .heaps
             .get(from_heap)
@@ -1307,8 +1306,8 @@ pub(crate) fn tiles_fuller(
         h.empty_since = None;
         (h.heap.clone(), i, at)
     };
-    crate::hostmem::piece(pool, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, pool })
+    crate::hostmem::piece(host_pool, kind.place(), len);
+    Some(Tiles { heap, number, at, len, kind, pool: host_pool })
 }
 
 impl Drop for Tiles {
@@ -1327,8 +1326,8 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     }
     let kind = fixed_kind(kind, pool, len);
     let (heap, number, at) = take(device, kind, len)?;
-    crate::hostmem::piece(pool, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, pool })
+    crate::hostmem::piece(host_pool, kind.place(), len);
+    Some(Tiles { heap, number, at, len, kind, pool: host_pool })
 }
 
 /// The kind a chunk of `len` bytes for `pool` asked of `kind` is taken from: the card's

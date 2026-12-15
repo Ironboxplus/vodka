@@ -1900,6 +1900,7 @@ fn select_lazy(
 /// add only bounded base keys before loading any shader containers.
 static OFFLINE_PREWARM: AtomicBool = AtomicBool::new(false);
 static OFFLINE_PREWARM_ALL: AtomicBool = AtomicBool::new(false);
+static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn is_offline_prewarm() -> bool {
     OFFLINE_PREWARM.load(Ordering::Relaxed)

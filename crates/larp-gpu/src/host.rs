@@ -1912,6 +1912,11 @@ pub(crate) fn host() -> Option<&'static Host> {
     host_for(HostUse::Gameplay).ok()
 }
 
+/// Returns the host GPU only if already initialized, without creating a device.
+pub(crate) fn host_if_initialized() -> Option<&'static Host> {
+    HOST.get().and_then(|h| h.as_ref().ok())
+}
+
 /// Called before starting title code, after the usual upscaler probes.
 /// Reuse their device or original failure without retrying initialization.
 pub fn require_gameplay_device() -> Result<(), &'static str> {
