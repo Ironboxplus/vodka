@@ -1550,9 +1550,9 @@ pub(crate) fn post_copy_buffers(list: &HostList, buffers: &[ID3D12Resource]) {
         return;
     }
     let after_sync = if list.compute {
-        SYNC_COMPUTE_SHADING | SYNC_COPY
+        SYNC_COMPUTE_SHADING | SYNC_COPY | SYNC_EXECUTE_INDIRECT
     } else {
-        SYNC_ALL_SHADING | SYNC_COPY
+        SYNC_ALL_SHADING | SYNC_COPY | SYNC_EXECUTE_INDIRECT
     };
     let mut batch: smallvec::SmallVec<[Buffer; 8]> = smallvec::SmallVec::with_capacity(buffers.len());
     for buf in buffers {

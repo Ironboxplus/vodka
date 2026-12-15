@@ -291,12 +291,16 @@ fn wait_tickets(mask: u64, tickets: &[u64; GATE_BUCKETS]) {
         let want = tickets[idx];
         let gate = &STRIPE_GATES[idx];
         let mut spins = 0u32;
+        let mut yields = 0u32;
         while gate.done.load(Acquire) != want {
             if spins < 256 {
                 spins += 1;
                 std::hint::spin_loop();
-            } else {
+            } else if yields < 256 {
+                yields += 1;
                 std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
     }

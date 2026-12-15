@@ -4291,7 +4291,7 @@ impl Module {
 
     /// Propagates `whole_quad` through blocks whose every incoming edge comes
     /// from a `whole_quad` block via an unconditional jump or a wave-uniform
-    /// conditional branch (`dx.op.waveActiveAnyTrue` / `waveActiveAllTrue`).
+    /// conditional branch (`dx.op.waveAnyTrue` / `waveAllTrue` / `waveActiveAllEqual.*`).
     fn expand_whole_quad(&mut self) {
         let n = self.blocks.len();
         if n <= 1 || self.whole_quad.is_empty() {
@@ -4327,9 +4327,16 @@ impl Module {
                 match blk.term {
                     Some(Term::Br(_)) => true,
                     Some(Term::CondBr(cond, _, _)) => {
-                        self.call_args(cond, "dx.op.waveActiveAllEqual.i1").is_some()
-                            || self.call_args(cond, "dx.op.waveAnyTrue").is_some()
-                            || self.call_args(cond, "dx.op.waveAllTrue").is_some()
+                        let is_wave_uniform = match self.op_of(cond) {
+                            Some(&Op::Call(f, _)) => {
+                                let name = self.funcs[f as usize].name.as_str();
+                                name == "dx.op.waveAnyTrue"
+                                    || name == "dx.op.waveAllTrue"
+                                    || name.starts_with("dx.op.waveActiveAllEqual.")
+                            }
+                            _ => false,
+                        };
+                        is_wave_uniform
                     }
                     _ => false,
                 }

@@ -1281,6 +1281,9 @@ pub(crate) fn is_pipeline_dirty(
     let use_hot = is_hot || rt.promote_all.load(Relaxed);
     let has_any_pass_bump = any_global_pass_bump || (use_hot && any_hot_pass_bump);
 
+    let nvidia_hot_float = use_hot
+        && larp_shader::emit::host_nvidia()
+        && !larp_shader::emit::host_float_explicitly_set();
     if rt.dirty_replacements.is_empty()
         && rt.targets.is_empty()
         && !has_any_pass_bump
@@ -1288,6 +1291,7 @@ pub(crate) fn is_pipeline_dirty(
         && !rt.rules_sources_changed
         && !rt.has_saved_global_nonzero.load(Relaxed)
         && !(use_hot && rt.has_saved_hot_nonzero.load(Relaxed))
+        && !nvidia_hot_float
     {
         return false;
     }
@@ -1320,6 +1324,10 @@ pub(crate) fn is_pipeline_dirty(
         (se, sr)
     };
 
+    if nvidia_hot_float && saved_root.is_none() {
+        DIRTY_PIPELINES.fetch_add(1, Relaxed);
+        return true;
+    }
     let mut dirty = false;
     let mut pending_static_updates: Vec<((u64, u8), u64, [u8; 8])> = Vec::new();
     for ((s, &(h_opt, sc, sb, primary_variant)), saved_entry) in shaders.iter().zip(&parsed_shaders).zip(saved_entries) {

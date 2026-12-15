@@ -472,10 +472,11 @@ pub(crate) fn cached_dxil_variant(container: &[u8], quad: bool, unpromoted: bool
     CACHE
         .cached_dxil(|| resolve_tiered_key(container, variant, None, strips).0)
         .or_else(|| CACHE.cached_dxil(|| resolve_tiered_key(container, variant, Some(false), strips).0))
+        .or_else(|| CACHE.cached_dxil(|| resolve_tiered_key(container, variant, Some(true), strips).0))
 }
 
 /// Reloads translated DXIL matching `expected_hash` (if non-zero), falling back
-/// to the cold-tier cache key when a shader was promoted cold->hot after its
+/// to the opposite tier (cold or hot) when a shader changed tier after its
 /// `Translated.host` metadata was frozen and its DXIL shed.
 pub(crate) fn reload_matching(
     container: &[u8],
@@ -490,18 +491,20 @@ pub(crate) fn reload_matching(
             larp_shader::emit::translate(c).map_err(|e| e.to_string())
         }
     };
+    let (_, first_hot_float) = resolve_tiered_key(container, variant, None, postfx_strips(container));
+    let alt_hot = first_hot_float.is_none();
     match translation_with_tier(container, variant, None, do_translate) {
         Ok(host) if expected_hash == [0u8; 16] || content_hash16(&host) == expected_hash => {
             Some(std::sync::Arc::from(host.dxil))
         }
-        Ok(_) => match translation_with_tier(container, variant, Some(false), do_translate) {
-            Ok(cold) if content_hash16(&cold) == expected_hash => Some(std::sync::Arc::from(cold.dxil)),
+        Ok(_) => match translation_with_tier(container, variant, Some(alt_hot), do_translate) {
+            Ok(alt) if content_hash16(&alt) == expected_hash => Some(std::sync::Arc::from(alt.dxil)),
             Ok(_) => {
                 tracing::warn!(quad, "shader: shed DXIL reload hash mismatch across hot and cold tiers");
                 None
             }
             Err(e) => {
-                tracing::warn!(error = %e, quad, "shader: shed cold-tier DXIL could not be reloaded");
+                tracing::warn!(error = %e, quad, "shader: shed alternate-tier DXIL could not be reloaded");
                 None
             }
         },

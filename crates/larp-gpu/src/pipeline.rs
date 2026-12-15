@@ -119,15 +119,11 @@ fn shed_dxil_enabled() -> bool {
     *ON.get_or_init(|| shed_dxil_enabled_from(std::env::var("LARP_SHED_DXIL").ok().as_deref()))
 }
 /// Reloads translated DXIL from the on-disk shader cache for `container`,
-/// matching `expected_hash` (trying the cold-tier cache key as fallback if the
-/// shader was promoted cold->hot after its `Translated.host` was frozen).
+/// matching `expected_hash` (trying the alternate tier cache key as fallback if
+/// the shader changed tier after its `Translated.host` was frozen).
 /// Late pipelines can translate again if the entry disappeared after shedding.
 fn reload_dxil_checked(container: &[u8], quad: bool, expected_hash: [u8; 16]) -> Option<Arc<[u8]>> {
     crate::shader_cache::reload_matching(container, quad, expected_hash)
-}
-/// Reloads translated DXIL from the on-disk shader cache for `container`.
-fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
-    reload_dxil_checked(container, quad, [0u8; 16])
 }
 /// Drops translated DXIL bytecodes from non-replaced shaders once warmup has
 /// finished, keeping `Shader::container` and binding metadata resident. Late
