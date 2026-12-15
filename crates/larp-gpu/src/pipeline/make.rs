@@ -1655,7 +1655,11 @@ fn prior_draws() -> &'static HashSet<String> {
 /// compute pipelines, under `PrewarmMode::All`, when no `drawn-pipelines.txt`
 /// history exists yet, or when `key` was drawn in an earlier run.
 fn should_eager_queue(p: &Pending) -> bool {
-    if p.computes() || p.base.is_some() || p.hot_tier.load(Ordering::Relaxed) {
+    if p.computes()
+        || p.base.is_some()
+        || p.preload_tier() != TIER_NONE
+        || p.hot_tier.load(Ordering::Relaxed)
+    {
         return true;
     }
     if super::incremental::prewarm_mode(false) == super::incremental::PrewarmMode::All {
@@ -2092,6 +2096,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
                 return;
             }
             let genuinely_hot = p.computes()
+                || p.preload_tier() != TIER_NONE
                 || with_variant.contains(p.key())
                 || is_drawn
                 || p.hot_tier.load(Ordering::Relaxed)

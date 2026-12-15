@@ -161,17 +161,7 @@ fn cached_warm_cap() -> u64 {
     if let Ok(mut checked) = WARM_CAP_CACHE.try_lock() {
         let now = std::time::Instant::now();
         if checked.is_none_or(|last| now.saturating_duration_since(last) >= HEADROOM_REFRESH) {
-            // Gate warm-pool retention on the tighter of commit and physical RAM
-            // headroom so 16 GB Windows hosts with large pagefiles drop from
-            // 512 MiB -> 128 MiB -> 0 MiB well before the 2 GiB physical cliff.
-            let headroom = match (
-                crate::host::available_commit_headroom(),
-                crate::host::available_physical_ram(),
-            ) {
-                (Some(commit), Some(phys)) => Some(commit.min(phys)),
-                (commit, phys) => commit.or(phys),
-            };
-            let cap = warm_cap_for_headroom(headroom);
+            let cap = warm_cap_for_headroom(crate::host::available_commit_headroom());
             LAST_WARM_CAP.store(cap, Relaxed);
             *checked = Some(now);
         }

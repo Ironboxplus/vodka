@@ -25,8 +25,8 @@ const REPORT: u8 = 1;
 const LIVE: u8 = 2;
 
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
-/// Defaults to 512 on <=16T CPUs to avoid over-splitting while CPU-bound, and
-/// 256 on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
+/// Defaults to 512 on <=16T CPUs to avoid over-splitting into 10-12 submits/frame
+/// while CPU-bound, and 256 on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
 fn min_weight() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
@@ -79,12 +79,12 @@ fn name(m: u8) -> &'static str {
 }
 
 /// `LARP_SEND_AS_PREPARED_PARTS`: the most groups a call is split into.
-/// Defaults to 2 on <=16T CPUs (cuts extra ExecuteCommandLists overhead while
-/// still overlapping GPU work) and 3 on >16T CPUs.
+/// Defaults to 2 on <=12T CPUs (cuts extra ExecuteCommandLists overhead while
+/// still overlapping GPU work) and 3 on >12T CPUs.
 fn parts() -> usize {
     static PARTS: OnceLock<usize> = OnceLock::new();
     *PARTS.get_or_init(|| {
-        let default = if crate::host::effective_frame_threads() <= 16 {
+        let default = if crate::host::effective_frame_threads() <= 12 {
             2usize
         } else {
             3usize
@@ -93,7 +93,7 @@ fn parts() -> usize {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(default)
-            .clamp(2, 4)
+            .clamp(2, 3)
     })
 }
 
@@ -462,9 +462,6 @@ struct Call {
     run_ends: Vec<usize>,
     /// Live: the group being submitted.
     group: usize,
-    /// Live: true once at least one non-empty group actually ran `Host::submit`
-    /// in this split call (guards `is_continuation()` if Group 0 was empty).
-    ran_group: bool,
     /// The last group sent, and the fence value behind it.
     last_sent: Option<(usize, u64)>,
     /// Live: when each group was sent.
@@ -496,7 +493,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     }
     line_due();
     add(CALLS, 1);
-    if lists.len() < 2 || crate::submitahead::has_backlog() {
+    if lists.len() < 2 {
         add(SMALL, 1);
         return false;
     }
@@ -538,7 +535,6 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
                     summaries: Vec::new(),
                     run_ends,
                     group: 0,
-                    ran_group: false,
                     last_sent: None,
                     sends: Vec::new(),
                     begun: None,
@@ -558,7 +554,6 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             summaries: plan.summaries,
             run_ends: Vec::new(),
             group: 0,
-            ran_group: false,
             last_sent: None,
             sends: Vec::new(),
             begun: None,
@@ -585,17 +580,6 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(ADVANCE_US, advance);
     }
     true
-}
-
-/// True while `Host::submit` is preparing a continuation group of a live
-/// `sendprep` split under the same held submission lock after an earlier
-/// non-empty group already ran per-call housekeeping (`sweep`, `slotfree::send`,
-/// `mips::submission`, `texevents::lingered`).
-pub(super) fn is_continuation() -> bool {
-    if mode() != LIVE {
-        return false;
-    }
-    CALL.with(|c| c.borrow().as_ref().is_some_and(|call| call.mode == LIVE && call.ran_group))
 }
 
 /// `Host::submit`, on entry.
@@ -679,7 +663,6 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
             return;
         }
         // Live: in order, above the group before.
-        call.ran_group = true;
         let g = call.group;
         if let Some((before, value)) = call.last_sent
             && (g <= before || *fence <= value)

@@ -2806,15 +2806,15 @@ fn meet(a: usize, b: usize, c: usize, d: usize) -> bool {
 struct FastReaderSlot(std::sync::atomic::AtomicUsize);
 
 const FAST_READER_SLOTS: usize = 64;
-static ACTIVE_CHANGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static SPANS_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_CHANGES: FastReaderSlot = FastReaderSlot(std::sync::atomic::AtomicUsize::new(0));
+static SPANS_WAITING: FastReaderSlot = FastReaderSlot(std::sync::atomic::AtomicUsize::new(0));
 static FAST_READERS: [FastReaderSlot; FAST_READER_SLOTS] =
     [const { FastReaderSlot(std::sync::atomic::AtomicUsize::new(0)) }; FAST_READER_SLOTS];
-static NEXT_FAST_READER_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static NEXT_FAST_READER_SLOT: FastReaderSlot = FastReaderSlot(std::sync::atomic::AtomicUsize::new(0));
 
 thread_local! {
     static FAST_READER_SLOT: usize =
-        NEXT_FAST_READER_SLOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & (FAST_READER_SLOTS - 1);
+        NEXT_FAST_READER_SLOT.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & (FAST_READER_SLOTS - 1);
 }
 
 #[inline]
@@ -2829,14 +2829,14 @@ struct WaitingGuard;
 impl WaitingGuard {
     #[inline]
     fn enter() -> Self {
-        SPANS_WAITING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SPANS_WAITING.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Self
     }
 }
 
 impl Drop for WaitingGuard {
     fn drop(&mut self) {
-        SPANS_WAITING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        SPANS_WAITING.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -2860,8 +2860,8 @@ impl Drop for Span {
     fn drop(&mut self) {
         match *self {
             Span::Fast(slot) => {
-                FAST_READERS[slot].0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                if SPANS_WAITING.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                let prev = FAST_READERS[slot].0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                if prev == 1 && SPANS_WAITING.0.load(std::sync::atomic::Ordering::SeqCst) != 0 {
                     let _s = spans();
                     SPANS_LEFT.notify_all();
                 }
@@ -2869,7 +2869,7 @@ impl Drop for Span {
             Span::Change(id) => {
                 let mut s = spans();
                 s.changes.retain(|c| c.0 != id);
-                ACTIVE_CHANGES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                ACTIVE_CHANGES.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 if s.waiting > 0 {
                     SPANS_LEFT.notify_all();
                 }
@@ -3058,7 +3058,7 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         s.next += 1;
         let id = s.next;
         s.changes.push((id, at, end, false));
-        ACTIVE_CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ACTIVE_CHANGES.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _waiting = WaitingGuard::enter();
         while fast_readers_any()
             || s.reads.iter().any(|r| meet(r.1, r.2, at, end))
@@ -3099,14 +3099,14 @@ pub fn title_memory_reading(at: usize, len: usize) -> Reading {
 /// runtime changes a mapping of those bytes (or waits to), for a caller
 /// that has another way to read and would rather not wait.
 pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
-    if ACTIVE_CHANGES.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+    if ACTIVE_CHANGES.0.load(std::sync::atomic::Ordering::SeqCst) == 0 {
         let slot = FAST_READER_SLOT.with(|&s| s);
         FAST_READERS[slot].0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if ACTIVE_CHANGES.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        if ACTIVE_CHANGES.0.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             return Some(Reading(Span::Fast(slot)));
         }
-        FAST_READERS[slot].0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        if SPANS_WAITING.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        let prev = FAST_READERS[slot].0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if prev == 1 && SPANS_WAITING.0.load(std::sync::atomic::Ordering::SeqCst) != 0 {
             let _s = spans();
             SPANS_LEFT.notify_all();
         }

@@ -33,11 +33,9 @@
 #endif
 
 // Interface: user data b0 space0 12 dwords
-//   [dword 8 (ud2.x): table0 byte offset * 8; dword 9 (ud2.y): table1 byte offset * 8]
+//   [dword 0 (ud[0].x): #2811 USER_ZERO; dword 8 (ud[2].x): table0 byte offset * 8; dword 9 (ud[2].y): table1 byte offset * 8]
 cbuffer RootCB : register(b0, space0) {
-    uint4 ud0;
-    uint4 ud1;
-    uint4 ud2;
+    uint4 ud[3];
 };
 
 ByteAddressBuffer t_views  : register(t252, space1);
@@ -418,8 +416,10 @@ static void eval_pbr_brdf(
 }
 
 PSOut main(float4 sv_pos : SV_Position) {
-    const uint t0 = ud2.x;
-    const uint t1 = ud2.y;
+    const uint  uz   = ud[0].x; // #2811 USER_ZERO: dynamic row prevents NVIDIA stale root-constant bug
+    const uint4 row2 = ud[2u + uz];
+    const uint  t0   = row2.x;
+    const uint  t1   = row2.y;
 
     const uint  px_u  = (uint)sv_pos.x;
     const uint  py_u  = (uint)sv_pos.y;

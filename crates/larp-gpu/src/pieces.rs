@@ -132,14 +132,8 @@ const OWN: u64 = LARGE / 2;
 /// that the pieces made and released each frame map and unmap few of them
 /// (a mapping is an operation on the graphics queue, which the copy queue
 /// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds. 1 MiB: at 4 MiB a 6 GB card's run had 764 MB of chunks
-/// mapped for 417-517 MB of pieces, a chunk staying for the last small
-/// piece in it; the mappings are made and undone behind an idle time
-/// (`crate::sparse`), so the churn stays small. (LarpCity PR #5692.)
-const CHUNK: u64 = 1 << 20;
-/// Free runs of a large buffer looked at for room in chunks that already
-/// have memory ([`State::held_fit`]) before the first fit is taken.
-const FIT_LOOK: usize = 128;
+/// buffer holds.
+const CHUNK: u64 = 4 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -254,8 +248,8 @@ struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
-    /// A large buffer's free units.
-    free: Option<Free>,
+    /// A large buffer's free units: first unit → units, apart.
+    free: Option<BTreeMap<u32, u32>>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -349,7 +343,7 @@ impl State {
             match rest {
                 Rest::Units(slot, first, n, span) => {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                        free.give(first, n);
+                        give(free, first, n);
                     }
                     drop(span);
                 }
@@ -441,7 +435,7 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| Free::whole(UNITS));
+        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -463,14 +457,12 @@ impl State {
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
-        let mut found = self.held_fit(n);
-        if found.is_none() {
-            for (&slot, b) in &mut self.buffers {
-                let Some(free) = b.free.as_mut() else { continue };
-                if let Some(first) = free.take(n) {
-                    found = Some((slot, first));
-                    break;
-                }
+        let mut found = None;
+        for (&slot, b) in &mut self.buffers {
+            let Some(free) = b.free.as_mut() else { continue };
+            if let Some(first) = take_units(free, n) {
+                found = Some((slot, first));
+                break;
             }
         }
         let (slot, first) = match found {
@@ -478,7 +470,7 @@ impl State {
             None => {
                 let slot = self.new_buffer(1, LARGE, true)?;
                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, free.take(n)?)
+                (slot, take_units(free, n)?)
             }
         };
         let offset = u64::from(first) * UNIT;
@@ -488,7 +480,7 @@ impl State {
                 Some(span) => Some(span),
                 None => {
                     if let Some(free) = b.free.as_mut() {
-                        free.give(first, n);
+                        give(free, first, n);
                     }
                     add(NO_BUFFER, 1);
                     return None;
@@ -497,31 +489,6 @@ impl State {
             None => None,
         };
         Some((slot, offset, span))
-    }
-
-    /// Room for `n` units in chunks of a reserved large buffer that have
-    /// memory already: its slot and first unit, taken. Each free run that
-    /// holds them is tried at its start and at its end (beside the next
-    /// piece), the first [`FIT_LOOK`] of a buffer. A piece placed so maps
-    /// nothing new, and the chunks a released piece left partly used fill
-    /// again before an empty one is mapped: the first fit alone took the
-    /// lowest free units, whether their chunk had memory or not.
-    fn held_fit(&mut self, n: u32) -> Option<(u32, u32)> {
-        let len = u64::from(n) * UNIT;
-        for (&slot, b) in &mut self.buffers {
-            let (Some(free), Some(sparse)) = (b.free.as_mut(), b.sparse.as_ref()) else { continue };
-            let tries = free.fit_tries(n, FIT_LOOK);
-            if tries.is_empty() {
-                continue;
-            }
-            let ranges: Vec<(u64, u64)> = tries.iter().map(|&(_, at)| (u64::from(at) * UNIT, len)).collect();
-            if let Some(i) = sparse.first_held(&ranges) {
-                let (run, at) = tries[i];
-                free.take_at(run, at, n);
-                return Some((slot, at));
-            }
-        }
-        None
     }
 
     /// The piece at `address` is released: its space rests until the
@@ -636,117 +603,30 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
-/// Units a block of [`Free::longest`] covers.
-const BLOCK: u32 = 4096;
-
-/// A large buffer's free units: runs by their first unit (first unit →
-/// units, apart), and of each [`BLOCK`] of units the longest run that
-/// starts in it. Skips fragmented blocks in O(blocks) instead of walking
-/// every sliver under `STATE`'s lock (#1294, adapted for sparse `held_fit`).
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Free {
-    runs: BTreeMap<u32, u32>,
-    longest: Vec<u32>,
+/// `n` units from the first free run that has them.
+fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
+    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
+    free.remove(&first);
+    if len > n {
+        free.insert(first + n, len - n);
+    }
+    Some(first)
 }
 
-impl Free {
-    /// `units` units, all free.
-    fn whole(units: u32) -> Free {
-        let mut free = Free { runs: BTreeMap::new(), longest: vec![0; units.div_ceil(BLOCK) as usize] };
-        if units > 0 {
-            free.insert(0, units);
-        }
-        free
+/// Units `[first, first + n)` free again, joined with their neighbours.
+fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
+    if let Some((&a, &len)) = free.range(..first).next_back()
+        && a + len == first
+    {
+        free.remove(&a);
+        first = a;
+        n += len;
     }
-
-    fn insert(&mut self, first: u32, len: u32) {
-        self.runs.insert(first, len);
-        let block = (first / BLOCK) as usize;
-        if block >= self.longest.len() {
-            self.longest.resize(block + 1, 0);
-        }
-        self.longest[block] = self.longest[block].max(len);
+    if let Some(&len) = free.get(&(first + n)) {
+        free.remove(&(first + n));
+        n += len;
     }
-
-    fn remove(&mut self, first: u32) -> Option<u32> {
-        let len = self.runs.remove(&first)?;
-        let block = first / BLOCK;
-        if self.longest[block as usize] == len {
-            let from = block * BLOCK;
-            self.longest[block as usize] =
-                self.runs.range(from..).take_while(|&(&at, _)| at - from < BLOCK).map(|(_, &len)| len).max().unwrap_or(0);
-        }
-        Some(len)
-    }
-
-    /// `n` units from the first free run that has them.
-    fn take(&mut self, n: u32) -> Option<u32> {
-        let block = self.longest.iter().position(|&len| len >= n)? as u32;
-        let (&first, &len) = self.runs.range(block * BLOCK..).find(|&(_, &len)| len >= n)?;
-        self.remove(first);
-        if len > n {
-            self.insert(first + n, len - n);
-        }
-        Some(first)
-    }
-
-    /// Where `n` units may go, from the first `most` free runs that hold them:
-    /// (the run's first unit, the first unit taken), at the run's start and,
-    /// where it is longer, at its end. Skips blocks whose longest run is `< n`.
-    fn fit_tries(&self, n: u32, most: usize) -> Vec<(u32, u32)> {
-        let mut tries = Vec::new();
-        if most == 0 {
-            return tries;
-        }
-        let mut runs_found = 0usize;
-        for (b, &longest) in self.longest.iter().enumerate() {
-            if longest < n {
-                continue;
-            }
-            let from = b as u32 * BLOCK;
-            for (&run, &len) in self.runs.range(from..).take_while(|&(&at, _)| at - from < BLOCK) {
-                if len >= n {
-                    tries.push((run, run));
-                    if len > n {
-                        tries.push((run, run + len - n));
-                    }
-                    runs_found += 1;
-                    if runs_found == most {
-                        return tries;
-                    }
-                }
-            }
-        }
-        tries
-    }
-
-    /// Units `[at, at + n)` taken from the free run that starts at `run` (and
-    /// holds them): what is left of the run before and after them stays free.
-    fn take_at(&mut self, run: u32, at: u32, n: u32) {
-        let Some(len) = self.remove(run) else { return };
-        debug_assert!(run <= at && at + n <= run + len);
-        if at > run {
-            self.insert(run, at - run);
-        }
-        if run + len > at + n {
-            self.insert(at + n, run + len - at - n);
-        }
-    }
-
-    /// Units `[first, first + n)` free again, joined with their neighbours.
-    fn give(&mut self, mut first: u32, mut n: u32) {
-        if let Some((&a, &len)) = self.runs.range(..first).next_back()
-            && a + len == first
-        {
-            self.remove(a);
-            first = a;
-            n += len;
-        }
-        if let Some(len) = self.remove(first + n) {
-            n += len;
-        }
-        self.insert(first, n);
-    }
+    free.insert(first, n);
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -1633,55 +1513,5 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
-    }
-}
-
-#[cfg(test)]
-mod held_fit_tests {
-    use super::{BLOCK, Free, UNITS};
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn a_piece_tries_each_free_run_at_its_start_and_its_end_and_takes_only_its_units() {
-        // Runs: 0..4, 10..30, 40..42 (too short for 3).
-        let mut free = Free::default();
-        free.insert(0, 4);
-        free.insert(10, 20);
-        free.insert(40, 2);
-        assert_eq!(free.fit_tries(3, 8), vec![(0, 0), (0, 1), (10, 10), (10, 27)]);
-        assert_eq!(free.fit_tries(3, 1), vec![(0, 0), (0, 1)]);
-        // Taken at a run's end: the start stays free; in its middle: both sides.
-        free.take_at(10, 27, 3);
-        assert_eq!(free.runs, BTreeMap::from([(0, 4), (10, 17), (40, 2)]));
-        free.take_at(10, 12, 3);
-        assert_eq!(free.runs, BTreeMap::from([(0, 4), (10, 2), (15, 12), (40, 2)]));
-        // Given back, the units join their neighbours again.
-        free.give(12, 3);
-        free.give(27, 3);
-        assert_eq!(free.runs, BTreeMap::from([(0, 4), (10, 20), (40, 2)]));
-        assert_eq!(free.take(5), Some(10));
-    }
-
-    #[test]
-    fn free_blocks_skip_slivers_and_match_linear_walk() {
-        let mut free = Free::whole(10 * BLOCK);
-        let mut held = Vec::new();
-        while let Some(first) = free.take(3) {
-            held.push(first);
-            if first >= 9 * BLOCK {
-                break;
-            }
-        }
-        for &first in held[..held.len() - 1].iter().step_by(2) {
-            free.give(first, 3);
-        }
-        let rest = *held.last().unwrap() + 3;
-        assert_eq!(free.fit_tries(4, 2), vec![(rest, rest), (rest, 10 * BLOCK - 4)]);
-        assert_eq!(free.take(4), Some(rest));
-        assert_eq!(free.take(3), Some(0));
-        assert_eq!(free.take(10 * BLOCK), None);
-        assert_eq!(Free::whole(0).take(1), None);
-        assert_eq!(Free::default().take(1), None);
-        assert_eq!(Free::whole(UNITS).take(UNITS), Some(0));
     }
 }

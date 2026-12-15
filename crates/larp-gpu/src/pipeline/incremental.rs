@@ -1324,7 +1324,9 @@ pub(crate) fn is_pipeline_dirty(
         (se, sr)
     };
 
-    if nvidia_hot_float && saved_root.is_none() {
+    if nvidia_hot_float
+        && (saved_root.is_none() || saved_entries.iter().any(|e| e.is_some_and(|e| e.tier == 0)))
+    {
         DIRTY_PIPELINES.fetch_add(1, Relaxed);
         return true;
     }

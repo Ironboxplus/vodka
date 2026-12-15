@@ -72,7 +72,7 @@ pub(crate) fn on() -> bool {
         }
         tracing::info!(
             "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
-             ExecuteCommandLists returns once host lists or thin recordings are detached"
+             ExecuteCommandLists returns once host lists are detached"
         );
         true
     })
@@ -124,6 +124,7 @@ pub(crate) fn busy() -> bool {
 /// already waiting in [`LINE`] behind the call currently executing on
 /// `larp-submit-ahead`. Excludes `Work::Call` (`Signal`/`Wait`) so a normal
 /// `ExecuteCommandLists` + `Signal` pair does not suppress `sendprep`.
+#[cfg(test)]
 pub(crate) fn has_backlog() -> bool {
     LISTS_QUEUED.load(Acquire) > 0
 }

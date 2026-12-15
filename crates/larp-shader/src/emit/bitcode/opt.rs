@@ -3410,9 +3410,10 @@ impl Module {
                 }
             }
             Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.tertiary.i32" => {
-                // dx.op.ubfe (opcode 51): unsigned bitfield extract of `width` bits.
+                // dx.op.ubfe (opcode 52): unsigned bitfield extract of `width` bits.
+                // Never match opcode 51 (ibfe), which sign-extends negative values up to u32::MAX.
                 if let [op_v, width_v, _offset_v, _val_v] = args.as_slice()
-                    && self.int_k(*op_v) == Some((32, 51))
+                    && self.int_k(*op_v) == Some((32, 52))
                     && let Some((32, w)) = self.int_k(*width_v)
                 {
                     if w == 0 {
@@ -3570,7 +3571,7 @@ impl Module {
         let bits = self.and_mask(bits, 0xffff).unwrap_or(bits);
         let (extract_high, inner) = if let Some(&[code, width, offset, packed]) =
             self.call_args(bits, "dx.op.tertiary.i32")
-            && self.int_value(code) == Some(51)
+            && self.int_value(code) == Some(52)
             && self.int_value(width) == Some(16)
         {
             match self.int_value(offset) {
