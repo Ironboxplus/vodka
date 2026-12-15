@@ -222,59 +222,17 @@ fn bc7_dictionary_indices_line_up() {
 }
 
 #[test]
-fn streaming_chunk_boundaries_match_scalar_across_all_formats() {
+fn decode_reuses_thread_local_scratch() {
     let tables = Tables::parse_with(BUILTIN, false).unwrap();
-    // Exercise below, at, and across `CHUNK_BLOCKS` (256) boundaries for all 6 BC formats.
-    for &bc in &[1u8, 3, 4, 5, 6, 7] {
-        let (block_sz, _, _) = bc_params(bc);
-        for &blocks in &[1usize, 17, CHUNK_BLOCKS - 1, CHUNK_BLOCKS, CHUNK_BLOCKS + 1, CHUNK_BLOCKS * 2 + 13] {
-            let (src, _) = build_stream(&tables, bc, blocks, 0xCAFE_0000 + u64::from(bc) * 997 + blocks as u64, 512, true);
-            let mut dst_simd = vec![0xAAu8; blocks * block_sz];
-            let mut dst_scalar = vec![0x55u8; blocks * block_sz];
-            decode(bc, &src, &mut dst_simd, &tables).unwrap();
-            decode_impl(bc, &src, &mut dst_scalar, &tables, false).unwrap();
-            assert_eq!(dst_simd, dst_scalar, "BC{bc} blocks={blocks} mismatch between SIMD and scalar streaming");
-        }
-    }
-    // Invalid / short streams still fail cleanly without leaving state behind.
     let src = [0u8; 4096];
     let mut dst = vec![0u8; 16 * 16];
+    // Valid-sized empty/short calls or error recovery both exercise scratch resize/reuse cleanly.
     let _ = decode(7, &src, &mut dst, &tables);
+    let cap_first = RECORDS.with(|s| s.borrow().capacity());
+    assert!(cap_first >= 16 * 32);
     let _ = decode(1, &src, &mut dst[..8 * 8], &tables);
-}
-
-#[test]
-fn lut_and_add_indices_match_reference() {
-    for a in 0..=255u8 {
-        let mut expected = 0u16;
-        for k in 0..8 {
-            expected |= u16::from((a >> k) & 1) << (2 * k);
-        }
-        assert_eq!(SPREAD8[usize::from(a)], expected);
-        let [ze, zo] = NIBBLES_EVEN[usize::from(a)];
-        assert_eq!(NIBBLES_ODD[usize::from(a)], [zo, ze]);
-    }
-    let ref_add = |cur: i16, bits: u8, refv: i16, ref_bits: u8| -> i16 {
-        let up = |v: i16, b: u8| if b == 0 || b > 16 { 0 } else { (v as u16) << (16 - b) };
-        let sum = up(cur, bits).wrapping_add(up(refv, ref_bits)) as i16;
-        if bits == 0 { 0 } else { sum >> (16 - bits) }
-    };
-    let mut rng = Rng(0xDEAD_BEEF);
-    for bits in [2u8, 3, 4] {
-        for ref_bits in [0u8, 2, 3, 4] {
-            let mut raw = [0i16; 16];
-            let mut ref_ix = [0i16; 16];
-            for p in 0..16 {
-                raw[p] = (rng.u32() as i16) % 16;
-                ref_ix[p] = (rng.u32() as i16) % 16;
-            }
-            let mut got = [0i16; 16];
-            add_indices_16(&raw, bits, &ref_ix, ref_bits, &mut got);
-            for p in 0..16 {
-                assert_eq!(got[p], ref_add(raw[p], bits, ref_ix[p], ref_bits));
-            }
-        }
-    }
+    let cap_second = RECORDS.with(|s| s.borrow().capacity());
+    assert_eq!(cap_second, cap_first);
 }
 
 struct Rng(u64);
@@ -1097,7 +1055,7 @@ fn references_reach_history_then_the_dictionary() {
         assert_eq!(interleave(a, b), naive, "{a} {b}");
     }
 
-    let history: [usize; HISTORY] = std::array::from_fn(|k| 1000 + k);
+    let history: Vec<usize> = (1000..1000 + HISTORY).collect();
     let dictionary: Vec<usize> = (2000..2000 + DICTIONARY).collect();
     let zero = 0;
     let at = |i, r| *pick(i, r, &history, &dictionary, &zero);
@@ -1119,15 +1077,51 @@ fn references_reach_history_then_the_dictionary() {
 }
 
 #[test]
+fn residuals_unfold_as_zigzag() {
+    assert_eq!([0, 1, 2, 3, 4, 31].map(|v| zz(v, 5)), [0, 31, 1, 30, 2, 16]);
+    assert_eq!([0, 1, 2, 63].map(|v| zz(v, 6)), [0, 63, 1, 32]);
+    assert_eq!([0, 1, 2, 254, 255].map(|v| zz(v, 8)), [0, 255, 1, 127, 128]);
+    // Even bits 0b0011 (zigzag 3 = -2), odd bits 0b0100 (zigzag 4 = 2).
+    assert_eq!(nibbles(0b0010_0101, false), [-2, 2]);
+    assert_eq!(nibbles(0b0010_0101, true), [2, -2]);
+    assert_eq!(nibbles(0, false), [0, 0]);
+    assert_eq!(nibbles(0xff, false), [-8, -8]);
+    assert_eq!(nibbles(0x55, false), [-8, 0]);
+    assert_eq!(nibbles(0x02, true), [-1, 0]);
+}
+
+#[test]
+fn index_sums_wrap_at_their_width_and_rescale_the_reference() {
+    assert_eq!(add_index(1, 3, 2, 3), 3);
+    assert_eq!(add_index(3, 3, 3, 3), -2);
+    assert_eq!(add_index(-4, 3, -1, 3), 3);
+    assert_eq!(add_index(7, 4, 1, 4), -8);
+    // A 2-bit reference under a 3-bit index counts double, and the reverse
+    // loses its low bit.
+    assert_eq!(add_index(0, 3, 1, 2), 2);
+    assert_eq!(add_index(1, 3, -1, 2), -1);
+    assert_eq!(add_index(0, 2, 3, 3), 1);
+    assert_eq!(add_index(0, 2, -4, 3), -2);
+    // No reference, or one whose width is no width; no index at all.
+    assert_eq!(add_index(-3, 4, 5, 0), -3);
+    assert_eq!(add_index(2, 4, 5, 17), 2);
+    assert_eq!(add_index(5, 0, 5, 4), 0);
+}
+
+#[test]
 fn block_writer_fills_from_the_low_bit() {
     let mut w = Bits::default();
     w.put(0b1, 1);
+    w.put(0xff, 0);
     w.put(0xffff_fff5, 4);
-    w.put_raw(u64::MAX, 64);
+    w.put(u64::MAX, 64);
     assert_eq!((w.v, w.at), ((u128::from(u64::MAX) << 5) | 0b01011, 69));
-    w.put_raw(0x2a5, 58);
+    w.put(0x2a5, 58);
     w.put(1, 1);
-    assert_eq!(w.at, 128);
+    // The block is full: what follows is dropped.
+    w.put(1, 1);
+    w.put(u64::MAX, 64);
+    assert_eq!(w.at, 193);
     assert_eq!(
         w.v,
         1 << 127 | 0x2a5 << 69 | u128::from(u64::MAX) << 5 | 0b01011
