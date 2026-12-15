@@ -25,9 +25,8 @@ const REPORT: u8 = 1;
 const LIVE: u8 = 2;
 
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
-/// Defaults to 512 on <=16T CPUs (including 8C/16T laptops) and 384 on >16T
-/// CPUs to avoid over-splitting into 8+ submits/frame while CPU-bound
-/// (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
+/// Defaults to 512 on <=16T CPUs to avoid over-splitting while CPU-bound, and
+/// 256 on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
 fn min_weight() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
@@ -36,7 +35,7 @@ fn min_weight() -> u64 {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| {
                 let logical = crate::host::effective_frame_threads();
-                if logical <= 16 { 512 } else { 384 }
+                if logical <= 16 { 512 } else { 256 }
             })
     })
 }
@@ -122,7 +121,9 @@ const LATER_BLOCKED: usize = 17;
 const UNMATCHED: usize = 18;
 const ORDER_BAD: usize = 19;
 const DEP_UNSENT: usize = 20;
-const N: usize = 21;
+/// Otherwise splittable calls kept whole for a texture readback.
+const CUT_READBACK: usize = 21;
+const N: usize = 22;
 
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -174,16 +175,25 @@ struct Summary {
     title_writes: Vec<(usize, usize)>,
 }
 
+/// Resource keys only, collected across all title lists in the call.
+type TextureWrites = smallvec::SmallVec<[usize; 32]>;
+
 /// The summary of `hosts` (one title list's host lists). With `line` (the
 /// flights' writes in the air, joined, and by copy), what planning may take
 /// to the card is counted among the writes: copies that meet the flights'
 /// writes, and the bytes other copies' flights write under a refresh (a
 /// refresh followed by card copies closes them as that copy's writes).
-fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) -> Summary {
+fn summary(
+    hosts: &[&super::HostList],
+    line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
+    textures: &mut TextureWrites,
+) -> Summary {
     use super::Step;
     let mut s = Summary::default();
     for h in hosts {
         let d = h.deferred();
+        // HostList::wrote would lock again and clone every host texture.
+        textures.extend(d.wrote.keys().copied());
         s.weight += 1;
         for step in &d.copies {
             s.weight += 1;
@@ -292,10 +302,18 @@ fn rest_reason(p: &Prefix, rest: &[Summary]) -> Option<usize> {
     None
 }
 
-/// The groups of a call: title-list boundaries `[0, .., n]`, and per title
-/// list its host lists' count.
+#[derive(Debug, PartialEq, Eq)]
+enum Cuts {
+    /// No usable cut. Leave the original submission path alone.
+    Fallback,
+    /// A readback vetoed a usable cut. Submit once under the planning lock.
+    Whole,
+    /// Title-list boundaries [0, .., n].
+    Split(Vec<usize>),
+}
+
 struct Plan {
-    bounds: Vec<usize>,
+    cuts: Cuts,
     hosts: Vec<usize>,
     summaries: Vec<Summary>,
 }
@@ -336,11 +354,10 @@ fn plan(lists: &[This]) -> Plan {
 }
 
 fn plan_with(lists: &[This], threshold: u64) -> Plan {
-    let n = lists.len();
     let mut seen = super::FastSet::<This>::default();
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
         add(CUT_TWICE, 1);
-        return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
+        return Plan { cuts: Cuts::Fallback, hosts: Vec::new(), summaries: Vec::new() };
     }
     let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
     let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
@@ -348,42 +365,58 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
     };
+    let mut textures = TextureWrites::new();
     let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
-        let mut summary = summary(hosts, Some((&written, &by_copy)));
+        let mut summary = summary(hosts, Some((&written, &by_copy)), &mut textures);
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
         summary.run |= crate::list::has_setup_sync(list);
         summary
     }).collect();
-    let bounds = cut_bounds_with(&sums, parts(), threshold);
-    Plan { bounds, hosts: counts, summaries: sums }
+    // Check at the last planning step under host.submitted, after releasing
+    // line and every deferred lock. Never hold the registry across submit.
+    let cuts = cut_bounds_with(&sums, parts(), threshold, || {
+        crate::copyback::buffers::will_copy(&textures)
+    });
+    Plan { cuts, hosts: counts, summaries: sums }
 }
 
 #[cfg(test)]
 fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
-    cut_bounds_with(sums, groups, 256)
+    match cut_bounds_with(sums, groups, 256, || false) {
+        Cuts::Split(bounds) => bounds,
+        Cuts::Fallback => vec![0, sums.len()],
+        Cuts::Whole => unreachable!(),
+    }
 }
 
-fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize> {
+fn cut_bounds_with(
+    sums: &[Summary],
+    groups: usize,
+    threshold: u64,
+    will_copy: impl FnOnce() -> bool,
+) -> Cuts {
     let n = sums.len();
     let total: u64 = sums.iter().map(|s| s.weight).sum();
     if total < threshold {
         add(SMALL, 1);
-        return vec![0, n];
+        return Cuts::Fallback;
     }
-    let targets: Vec<u64> = (1..groups).map(|k| total >> (groups - k)).collect();
-    let mut bounds = vec![0];
-    let mut t = 0;
+    // The remaining cut count is also the shift for the next target:
+    // one quarter then one half for three groups, just half for two.
+    let mut remaining = groups - 1;
+    let mut bounds = Vec::with_capacity(groups + 1);
+    bounds.push(0);
     let mut weight = 0u64;
     let mut prefix = Prefix::default();
     let mut covered = 0;
     let mut tries = 0;
     for j in 1..n {
         weight += sums[j - 1].weight;
-        if t >= targets.len() {
+        if remaining == 0 {
             break;
         }
-        if weight < targets[t] {
+        if weight < total >> remaining {
             continue;
         }
         prefix.take(&sums[covered..j]);
@@ -391,8 +424,8 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize
         match rest_reason(&prefix, &sums[j..]) {
             None => {
                 bounds.push(j);
-                while t < targets.len() && weight >= targets[t] {
-                    t += 1;
+                while remaining != 0 && weight >= total >> remaining {
+                    remaining -= 1;
                 }
             }
             Some(why) => {
@@ -406,9 +439,18 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize
             }
         }
     }
-    add(MISSED, (targets.len() - t) as u64);
+    add(MISSED, remaining as u64);
+    // CUWF #1048: the title reads exposure targets without waiting. Keep
+    // their copies behind the whole call, as with send-as-prepared off.
+    if bounds.len() == 1 {
+        return Cuts::Fallback;
+    }
+    if will_copy() {
+        add(CUT_READBACK, 1);
+        return Cuts::Whole;
+    }
     bounds.push(n);
-    bounds
+    Cuts::Split(bounds)
 }
 
 /// The call this thread is sending, for the hooks in `Host::submit`.
@@ -467,24 +509,32 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
     let plan = plan_with(lists, threshold);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
-    let groups = plan.bounds.len() - 1;
-    if groups == 1 {
-        return false;
-    }
+    let bounds = match plan.cuts {
+        Cuts::Fallback => return false,
+        Cuts::Whole => {
+            // Returning false here would release both ordering locks. A
+            // signal could pass us or another call could take the owed copy.
+            let (taken, order) = crate::list::detach(lists);
+            drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
+            return true;
+        }
+        Cuts::Split(bounds) => bounds,
+    };
+    let groups = bounds.len() - 1;
     let _clear = Clear;
     if m == REPORT {
         let (taken, order) = crate::list::detach(lists);
         let mut run_ends = Vec::with_capacity(groups);
         let mut at = 0;
         for g in 0..groups {
-            at += plan.hosts[plan.bounds[g]..plan.bounds[g + 1]].iter().sum::<usize>();
+            at += plan.hosts[bounds[g]..bounds[g + 1]].iter().sum::<usize>();
             run_ends.push(at);
         }
         if at == order.len() && order.iter().enumerate().all(|(i, &o)| i == o) {
             CALL.with(|c| {
                 *c.borrow_mut() = Some(Call {
                     mode: m,
-                    bounds: plan.bounds,
+                    bounds,
                     summaries: Vec::new(),
                     run_ends,
                     group: 0,
@@ -504,7 +554,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     CALL.with(|c| {
         *c.borrow_mut() = Some(Call {
             mode: m,
-            bounds: plan.bounds.clone(),
+            bounds: bounds.clone(),
             summaries: plan.summaries,
             run_ends: Vec::new(),
             group: 0,
@@ -521,7 +571,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
                 call.group = g;
             }
         });
-        let (taken, order) = crate::list::detach(&lists[plan.bounds[g]..plan.bounds[g + 1]]);
+        let (taken, order) = crate::list::detach(&lists[bounds[g]..bounds[g + 1]]);
         submitted = host.execute_late_group(taken, order, queue, [0; 2], submitted);
     }
     drop(submitted);
@@ -701,7 +751,7 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
          groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
          outside_steps_ms_per_submission={outside:.3} submissions={} plan_check_ms_per_frame={:.3} \
          later_groups_waited_for_flights={} unmatched={}; cut-offs: named_twice={} run={} title_write={} read_refresh={} \
-         read_fill={} read_host={} read_copy={} targets_missed={}; must be zero: order_violations={} \
+         read_fill={} read_host={} read_copy={} targets_missed={} readback={}; must be zero: order_violations={} \
          sent_with_unsent_dependency={}",
         name(mode()),
         d[CALLS],
@@ -727,6 +777,7 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         d[CUT_READ_HOST],
         d[CUT_READ_COPY],
         d[MISSED],
+        d[CUT_READBACK],
         d[ORDER_BAD],
         d[DEP_UNSENT],
     );
@@ -746,10 +797,44 @@ mod tests {
     }
 
     #[test]
+    fn readback_cancels_every_cut_but_only_checks_splittable_calls() {
+        let lists = [64, 64, 128].map(|weight| Summary { weight, ..Summary::default() });
+        for groups in [2, 3] {
+            assert_eq!(cut_bounds_with(&lists, groups, 256, || true), Cuts::Whole);
+            assert_eq!(cut_bounds_with(&lists, groups, 512, || unreachable!()), Cuts::Fallback);
+        }
+        let blocked = [128, 128].map(|weight| Summary { weight, run: true, ..Summary::default() });
+        assert_eq!(cut_bounds_with(&blocked, 2, 256, || unreachable!()), Cuts::Fallback);
+    }
+
+    #[test]
+    fn readback_veto_retains_the_submission_instead_of_returning_it_to_the_caller() {
+        let lists = [128, 128].map(|weight| Summary { weight, ..Summary::default() });
+        assert_eq!(cut_bounds_with(&lists, 2, 256, || false), Cuts::Split(vec![0, 1, 2]));
+        assert_eq!(cut_bounds_with(&lists, 2, 256, || true), Cuts::Whole);
+        assert_eq!(cut_bounds_with(&lists, 2, 257, || unreachable!()), Cuts::Fallback);
+    }
+
+    #[test]
+    fn delayed_cut_consumes_all_targets_already_reached() {
+        let mut lists = [65, 64, 64, 66].map(|weight| Summary {
+            weight,
+            ..Summary::default()
+        });
+        // The first boundary reaches the quarter but a setup sync blocks it.
+        // The next reaches half (rounded down), satisfying both targets.
+        lists[1].run = true;
+        assert_eq!(cut_bounds(&lists, 3), [0, 2, 4]);
+        assert_eq!(cut_bounds(&lists, 2), [0, 2, 4]);
+        lists[1].run = false;
+        assert_eq!(cut_bounds(&lists, 3), [0, 1, 2, 4]);
+    }
+
+    #[test]
     fn duplicate_title_lists_keep_their_single_submission() {
         // The duplicate guard returns before the title lists are inspected.
         let list: This = std::ptr::dangling();
-        assert_eq!(plan(&[list, list]).bounds, [0, 2]);
+        assert_eq!(plan(&[list, list]).cuts, Cuts::Fallback);
     }
 
     #[test]

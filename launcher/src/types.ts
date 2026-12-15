@@ -13,14 +13,15 @@ export type Language =
   | 'it'
   | 'pl'
   | 'tr'
+  | 'ja'
   | 'ko'
-export type Tab = 'Play' | 'Setup' | 'Settings' | 'Mods' | 'Runtimes' | 'Console'
+export type Tab = 'Play' | 'Settings' | 'Saves' | 'Mods' | 'System' | 'Logs'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
+export type SettingsTab = 'graphics' | 'upscaling' | 'quality' | 'effects' | 'keybinds' | 'controller' | 'game' | 'folders' | 'advanced' | 'experimental'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
-export type LogFilter = 'all' | 'game' | 'shaders'
+export type LogFilter = 'all' | 'game' | 'shaders' | 'launcher' | 'problems'
 export type PresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk' | 'ink'
 export type BackendPresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk'
 
@@ -60,6 +61,7 @@ export interface LaunchOptions {
   vsync: boolean
   asyncCompute: boolean
   weatherFix: boolean
+  rainFix: boolean
   gpuCrashDiagnostics: boolean
   dsInput: 'auto' | 'native' | 'sdl'
   dsTriggers: boolean
@@ -76,7 +78,44 @@ export interface Theme {
   colors: Values
 }
 
+export interface LinuxOptions {
+  runner: 'proton' | 'wine'
+  proton: string
+  wine: string
+  protonPrefix: string
+  winePrefix: string
+  fsr: string
+  gameFile: string
+  automatic?: Partial<Record<'gameDir' | 'dataDir' | 'cacheDir', string>>
+  pins: Partial<Record<'frame_rate' | 'display_mode' | 'upscaler' | 'upscaler_mode' | 'frame_generation', string>>
+}
+
+export interface PlatformFacts {
+  updateMode: 'automatic' | 'manual'
+  archive: string
+  profile: boolean
+  agility: boolean
+  shortcut: boolean
+  requiredChecks: string[]
+  actions: string[]
+  runtimeDir: string | null
+  core: string
+  shaderDir: string | null
+  dataDir: string
+  cacheDir: string
+  logs: string
+  runnerChoices: LinuxOptions['runner'][]
+  defaultPins: LinuxOptions['pins']
+  pickers: [string, 'directory' | 'fileOrDirectory' | 'file' | 'exe'][]
+  prefixes: [string, string] | null
+  importPath: string | null
+  keyHints: [string, string][]
+  messages: [string, string][]
+}
+
 export interface Config {
+  linux?: LinuxOptions
+  rememberWindowState: boolean
   paths: Paths
   launch: LaunchOptions
   theme: Theme
@@ -94,6 +133,9 @@ export interface Definition {
 }
 
 export interface Bootstrap {
+  platform: PlatformFacts
+  startupStatus: import('./api/diagnostics').DiagnosticStatus | null
+  firstRun: boolean
   appVersion: string
   systemLanguage: string | null
   config: Config
@@ -140,17 +182,12 @@ export interface ProcessStatus {
   total: number | null
   failed: boolean
   cancelled: boolean
-  startupError: 'agility' | 'gameBuild' | null
+  startupError: 'agility' | 'gameBuild' | 'enhancedBarriers' | { d3d12: number } | null
 }
 
 export interface LogLine {
   source: string
   text: string
-}
-
-export interface StoredLogLine extends LogLine {
-  category: 'game' | 'shaders'
-  timestamp: string
 }
 
 export interface Package {
@@ -171,6 +208,7 @@ export interface RuntimeProgress {
 }
 
 export interface PathCheckState {
+  version?: string
   state: 'ok' | 'missing' | 'optional' | 'error'
   detail: string
 }
@@ -194,15 +232,16 @@ export interface Bindings {
   keyboardDriving: boolean
   vehicleAutoCenter: AutoCenterMode
   nativeActions: boolean
+  autoPadLayout: boolean
   wheelWeaponSwitch: boolean
   sprintMode: SprintMode
   keys: Record<string, string[]>
 }
 
 export interface BindingsPayload {
-  path: string
-  exists: boolean
-  bindings: Bindings
+  source: { path: string; digest: string | null }
+  bindings: Bindings | null
+  error: string | null
 }
 
 export interface SetupCheck {

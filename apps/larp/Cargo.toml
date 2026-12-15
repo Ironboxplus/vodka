@@ -1,7 +1,7 @@
 [package]
 name = "larp"
 description = "Command-line front end: inspect, census, convert, run."
-version.workspace = true
+version = "0.7.5"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -31,6 +31,7 @@ larp-ultrawide.workspace = true
 tracing.workspace = true
 
 [features]
+replay = ["larp-gpu/replay"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

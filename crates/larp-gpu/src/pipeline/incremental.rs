@@ -38,7 +38,9 @@ const TARGETS_FILE: &str = "recompile-targets.txt";
 
 // --- Shader variant codes (matching shader_cache converters) ---
 pub(crate) const VARIANT_NORMAL: u8 = 0;
+pub(crate) const VARIANT_BASE_UNPROMOTED: u8 = 1;
 pub(crate) const VARIANT_QUAD_MASKED: u8 = 2;
+pub(crate) const VARIANT_QUAD_UNPROMOTED: u8 = 3;
 
 // --- Shader feature bitset (64 bits) ---
 // Stage bits (0..=3)
@@ -92,20 +94,7 @@ pub(crate) const PASS_VERSION: [u16; 64] = [0; 64];
 /// while leaving ~81k cold never-drawn graphics pipelines at `Warm::Skip`.
 ///
 /// Version promotion is monotonic via `PASS_VERSION[b].max(HOT_PASS_VERSION[b])`.
-pub(crate) const HOT_PASS_VERSION: [u16; 64] = {
-    let mut v = [0u16; 64];
-    // Rev 1 across active hot stages: promotes #1141 (arcp 1/x), #1207 (FAST_MUL_LEGACY),
-    // hot-tier NVIDIA HOST_FLOAT=0b111, and Ada Wave32 opt.rs passes (u16 pack/unpack,
-    // RAR barrier dedup, uniform-branch quad derivatives) for hot gameplay shaders only
-    // while keeping ~81k cold never-drawn pipelines at Warm::Skip.
-    v[0] = 1; // FEAT_STAGE_VERTEX
-    v[1] = 1; // FEAT_STAGE_PIXEL
-    v[2] = 1; // FEAT_STAGE_COMPUTE
-    v[3] = 1; // FEAT_STAGE_MESH
-    // Rev 1: fix fold_mesh_wave32 drop_unused_functions() + sound abort_block/wave handling.
-    v[18] = 1; // FEAT_USED_MESH_FOLDABLE
-    v
-};
+pub(crate) const HOT_PASS_VERSION: [u16; 64] = [0; 64];
 
 // --- Pipeline root-signature / state feature bitset (32 bits) ---
 pub(crate) const ROOT_STAGE_MESH: u32 = 1 << 0;
@@ -115,6 +104,8 @@ pub(crate) const ROOT_STAGE_COMPUTE: u32 = 1 << 3;
 pub(crate) const ROOT_HAS_STATIC_SAMPLERS: u32 = 1 << 5;
 pub(crate) const ROOT_USES_SLOT_STRIDES: u32 = 1 << 6;
 pub(crate) const ROOT_USES_SLOT_SHIFTS: u32 = 1 << 7;
+pub(crate) const ROOT_USES_PROMOTED: u32 = 1 << 8;
+pub(crate) const ROOT_USES_LEAN: u32 = 1 << 9;
 
 /// Per-feature pipeline root-signature/state version table.
 pub(crate) const ROOT_VERSION: [u16; 32] = [0; 32];
@@ -503,6 +494,7 @@ pub(crate) fn classify_root_features(stage_names: &[&str], host_shaders: &[&Host
     for &s in stage_names {
         f |= root_stage_bit_of_name(s);
     }
+    let mut any_promoted = false;
     for h in host_shaders {
         if !h.static_samplers.is_empty() {
             f |= ROOT_HAS_STATIC_SAMPLERS;
@@ -513,6 +505,17 @@ pub(crate) fn classify_root_features(stage_names: &[&str], host_shaders: &[&Host
         if h.root_srvs.contains(&SLOT_SHIFTS) {
             f |= ROOT_USES_SLOT_SHIFTS;
         }
+        if !h.promoted_cbvs.is_empty()
+            || !h.promoted_srvs.is_empty()
+            || !h.promoted_table_srvs.is_empty()
+            || !h.promoted_samplers.is_empty()
+            || !h.promoted_table_uavs.is_empty()
+        {
+            any_promoted = true;
+        }
+    }
+    if any_promoted {
+        f |= ROOT_USES_PROMOTED;
     }
     f
 }
@@ -1174,10 +1177,14 @@ pub(crate) fn note_pipeline_root(
     stage_names: &[&str],
     host_shaders: &[&HostShader],
     content_hashes: &[[u8; 16]],
+    lean: bool,
 ) {
     let Some(rt) = STATE.get() else { return };
     let Some(key) = hex16(key_hex) else { return };
-    let used_root_features = classify_root_features(stage_names, host_shaders);
+    let mut used_root_features = classify_root_features(stage_names, host_shaders);
+    if lean {
+        used_root_features |= ROOT_USES_LEAN;
+    }
     let root_digest = root_version_digest(used_root_features, &ROOT_VERSION);
     let shader_outputs_hash = combine_shader_outputs(content_hashes);
     let next = PipelineRootEntry {
@@ -1223,9 +1230,13 @@ pub(crate) fn try_early_cutoff(
     if want_root_digest != saved_root.root_digest {
         return false;
     }
+    let lean = super::host::nvidia_lean_compute_guard(shaders, larp_shader::emit::host_nvidia())
+        || (saved_root.used_root_features & ROOT_USES_LEAN) != 0;
     let mut content_hashes = Vec::with_capacity(shaders.len());
     for s in shaders {
-        let translated = if is_quad && s.stage == "pixel" {
+        let translated = if lean {
+            s.unpromoted_translated(is_quad && s.stage == "pixel")
+        } else if is_quad && s.stage == "pixel" {
             s.quad_translated()
         } else {
             s.translated()

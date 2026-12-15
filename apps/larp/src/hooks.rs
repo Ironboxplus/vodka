@@ -24,6 +24,11 @@ fn opt_fence_wait_enabled() -> bool {
 /// Installs the native WaitOnAddress fence wait on the supported retail build
 /// unless disabled via `LARP_OPT_FENCE_WAIT=0` (`larpcity/larp#4477`).
 pub fn fence_wait(blake3_hex: &str, base: usize) {
+    // The title's recursive locks also wait when GPU fence detours are off.
+    watchdog_lock::install(blake3_hex, base);
+    // Cache the switch before title threads run, even with the detour off.
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::fence::waits::enabled();
     if !opt_fence_wait_enabled() {
         return;
     }
@@ -46,6 +51,138 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
     } {
         Ok(()) => tracing::info!("hook: installed title fence wait (WaitOnAddress)"),
         Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
+    }
+}
+
+/// #1889: the worker at +0x27efac enters the title's recursive lock. Its
+/// contended path at +0xa7c3ee loops immediately when +0x6180 cannot retain
+/// a semaphore slot. A failed compare normally updates the caller's snapshot
+/// and the loop makes progress. An unchanged, unavailable slot can burn a
+/// whole processor until the watchdog fires. Back off only in that case.
+/// This cannot repair a stale object or replace a missing unlock.
+mod watchdog_lock {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const CALL: usize = 0xA7_C3EE;
+    const WAIT: usize = 0x6180;
+    const ORIGINAL: [u8; 5] = [0xE8, 0x8D, 0x9D, 0x58, 0xFF];
+    type Wait = unsafe extern "system" fn(usize, u32, *mut u64) -> u8;
+    static WAIT_FN: OnceLock<Wait> = OnceLock::new();
+
+    pub(super) fn install(hash: &str, base: usize) {
+        if !std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|s| s.trim() == "lock-retry") {
+            return;
+        }
+        if !BUILD.eq_ignore_ascii_case(hash) {
+            tracing::warn!("hook: lock retry unavailable for this build");
+            return;
+        }
+        // SAFETY: this exact image is mapped before title execution. The
+        // caller passes the semaphore, a count of one and a stack snapshot.
+        let original = unsafe { std::mem::transmute::<usize, Wait>(base + WAIT) };
+        if WAIT_FN.set(original).is_err() {
+            return;
+        }
+        // SAFETY: the loader verifies the direct call and its destination.
+        // No other call to the semaphore helper is redirected.
+        match unsafe { larp_loader::call_site(base + CALL, &ORIGINAL, wait as *const () as usize) } {
+            Ok(()) => tracing::info!("hook: recursive lock retry backoff enabled"),
+            Err(error) => tracing::warn!(%error, "hook: lock retry not installed"),
+        }
+    }
+
+    const LIMIT: u32 = 1024;
+
+    #[derive(Clone, Copy, Default)]
+    struct Retries {
+        semaphore: usize,
+        snapshot: u64,
+        repeats: u32,
+    }
+
+    impl Retries {
+        fn pause(&mut self, semaphore: usize, before: u64, after: u64, result: u8) -> bool {
+            // The low seven bits are the slot, 127 requests a new one.
+            if result != 0 || before != after || after & 127 == 127 {
+                self.repeats = 0;
+                return false;
+            }
+            if self.semaphore != semaphore || self.snapshot != after {
+                *self = Self { semaphore, snapshot: after, repeats: 0 };
+            }
+            self.repeats += 1;
+            if self.repeats < LIMIT {
+                return false;
+            }
+            self.repeats = 0;
+            true
+        }
+    }
+
+    unsafe extern "system" fn wait(semaphore: usize, count: u32, snapshot: *mut u64) -> u8 {
+        thread_local! { static RETRIES: Cell<Retries> = Cell::default(); }
+        let original = WAIT_FN.get().expect("published before the call site");
+        // SAFETY: the snapshot belongs to this caller's stack. Only the
+        // original function reads or modifies the shared semaphore.
+        let (before, result, after) = unsafe {
+            let before = snapshot.read();
+            let result = original(semaphore, count, snapshot);
+            (before, result, snapshot.read())
+        };
+        let mut retries = RETRIES.get();
+        let pause = retries.pause(semaphore, before, after, result);
+        RETRIES.set(retries);
+        if pause {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    slot = after & 127,
+                    balance = (after as i64) >> 32,
+                    "watchdog: recursive lock retried {LIMIT} times with unchanged semaphore"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        result
+    }
+
+    #[test]
+    fn wrapper_forwards_the_count_result_and_changed_snapshot() {
+        let rel = i32::from_le_bytes(ORIGINAL[1..].try_into().unwrap());
+        assert_eq!((CALL + 5).wrapping_add_signed(rel as isize), WAIT);
+        unsafe extern "system" fn mock(semaphore: usize, count: u32, word: *mut u64) -> u8 {
+            // SAFETY: the test gives us a writable stack word.
+            unsafe { word.write(semaphore as u64) };
+            count as u8
+        }
+        assert!(WAIT_FN.set(mock).is_ok());
+        let mut word = 7;
+        // SAFETY: the mock accepts these arguments and lives through the test.
+        assert_eq!(unsafe { wait(42, 1, &mut word) }, 1);
+        assert_eq!(word, 42);
+    }
+
+    #[test]
+    fn retries_only_back_off_on_the_same_failed_wait_without_progress() {
+        let mut retries = Retries::default();
+        for _ in 1..LIMIT {
+            assert!(!retries.pause(10, 3, 3, 0));
+        }
+        assert!(retries.pause(10, 3, 3, 0));
+        for (addr, before, after, result) in [
+            (20, 3, 3, 0), (10, 4, 4, 0), (10, 3, 5, 0), (10, 3, 3, 1), (10, 127, 127, 0),
+        ] {
+            retries = Retries::default();
+            for _ in 1..LIMIT {
+                assert!(!retries.pause(10, 3, 3, 0));
+            }
+            assert!(!retries.pause(addr, before, after, result));
+            assert!(!retries.pause(10, 3, 3, 0));
+        }
     }
 }
 
@@ -152,6 +289,9 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
+    // One sample across wakes and retries, excluding spins and the original call.
+    #[cfg(feature = "diagnostics")]
+    let finish_wait = larp_gpu::fence::waits::start_title();
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {
@@ -159,9 +299,13 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
+            #[cfg(feature = "diagnostics")]
+            finish_wait();
             return fallback();
         }
         if fence_reached(observed, expected) {
+            #[cfg(feature = "diagnostics")]
+            finish_wait();
             let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
             let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
             if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {
@@ -1121,35 +1265,50 @@ static PHASE_INVOKE: AtomicUsize = AtomicUsize::new(0);
 static PHASE_ID: AtomicUsize = AtomicUsize::new(0);
 static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
 
-/// In place of the title's call of a render phase: the same call, with the
-/// phase named to the layer for as long as it records
-/// (`larp_hle::cardzones::title_records`), and a zone on this thread.
+/// Both serial and parallel recording go through here. Raise priority only
+/// for the call itself when requested, leaving deferred replay workers alone.
 extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
+    let record = || larp_hle::modules::placement::with_recording_priority(|| original(phase));
+    if !larp_tracy::ON {
+        return record();
+    }
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
-    let result = original(phase);
+    let result = record();
     larp_hle::cardzones::title_records(before);
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// Install the phase hook for profiling or opt-in recording priority.
+/// Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    let priority = larp_hle::modules::placement::recording_priority_enabled();
+    if !larp_tracy::ON && !priority {
         return;
     }
-    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
-        tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
+        tracing::warn!(priority, "hook: no render phase hook for this build");
         return;
     };
+    if larp_tracy::ON {
+        name_phases(phases);
+    }
+    let f = phases.invoke;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
+        Ok(()) => tracing::info!(priority, "hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
+        Err(e) => tracing::warn!(priority, "hook: frame_render_phase_invoke at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
+/// Group profiler zones by the title's render phase.
+fn name_phases(phases: larp_game::hooks::RenderPhases) {
     PHASE_ID.store(phases.id, Ordering::Relaxed);
     let _ = PHASE_NAMES.set(
         (0..256u32)
@@ -1163,13 +1322,6 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
             })
             .collect(),
     );
-    let f = phases.invoke;
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`, and no title code runs yet.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
-        Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
-    }
 }
 
 /// `frame_render_phases_create` as it was.
@@ -1182,9 +1334,11 @@ static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
-    let result = original();
-    larp_hle::modules::d3d12x::wait_until_all_made();
-    result
+    larp_gpu::pipeline::with_render_phase_preloads(|| {
+        let result = original();
+        larp_hle::modules::d3d12x::wait_until_all_made();
+        result
+    })
 }
 
 /// Detours the routine that builds the title's render phases in the image
@@ -1218,8 +1372,14 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::ticks::entered();
     larp_hle::reflex::tick_begin();
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::ticks::calling();
     let result = original(state);
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::ticks::returned();
     larp_hle::reflex::tick_end();
     result
 }
@@ -1265,6 +1425,10 @@ pub fn reflex(blake3_hex: &str, base: usize) {
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, replacement, original) } {
             Ok(()) => {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
+                #[cfg(feature = "diagnostics")]
+                if std::ptr::eq(original, &INGAME_TICK) {
+                    larp_gpu::ticks::configure();
+                }
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     larp_hle::dlss::render_thread_hooked();
                 }
@@ -2472,32 +2636,14 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Tells the layer where the title keeps its mip job limits, its frame step
-/// and its streaming speed threshold in the image at `base`, if it is a
-/// build we have them for: the limits then follow the frame rate
-/// (`larp_gpu::texjobs`). Call before the title runs.
-pub fn tex_jobs(blake3_hex: &str, base: usize) {
-    let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
-        tracing::warn!("hook: none for this build (mip job limits): the title's limits stay as they are at any frame rate");
-        return;
-    };
-    larp_hle::texjobs::install(larp_hle::texjobs::Title {
-        limits: base + m.limits,
-        step: base + m.step,
-        speed_threshold: base + m.motion + 0x30,
-    });
-}
-
-/// Mip streaming's decisions as they were, for the diagnostics counts
-/// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
+/// Mip streaming's decisions as they were. Eligibility is shared with the
+/// adaptive limits hook. Diagnostics also follow add entry, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
 /// count is taken by its replacement, `crate::mips`).
-#[cfg(feature = "diagnostics")]
 static MIP_COUNTS: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
 
 /// # Safety
 /// Slot `i` of [`MIP_COUNTS`] holds the function as it was, of type `F`.
-#[cfg(feature = "diagnostics")]
 unsafe fn mip_original<F: Copy>(i: usize) -> F {
     let at = MIP_COUNTS[i].load(Ordering::Acquire);
     // SAFETY: by the contract, a function pointer of type `F`.
@@ -2511,7 +2657,7 @@ unsafe fn mip_original<F: Copy>(i: usize) -> F {
 extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64) -> u64 {
     use larp_hle::texevents::mips;
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(0) };
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(1) };
     let queued = mips::queued(texinfo as usize);
     let outcome = original(job, texinfo, target, prio);
     mips::asked(texinfo as usize, target as u8, queued, outcome as u32);
@@ -2521,20 +2667,62 @@ extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64)
 /// In place of `tex_mip_request_eligible_q(class, slot, job, target,
 /// force)`: the fifth argument is on the stack and is passed on there;
 /// the result is al.
-#[cfg(feature = "diagnostics")]
-extern "system" fn mip_eligible(class: u64, slot: u64, job: u64, target: u64, force: u64) -> u64 {
+extern "system" fn mip_eligible(class: u32, slot: u16, job: *const u32, target: u8, force: u8) -> u8 {
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(1) };
+    let original: extern "system" fn(u32, u16, *const u32, u8, u8) -> u8 = unsafe { mip_original(0) };
+    let local;
+    let job = if force == 0 && let Some(scale) = larp_gpu::frame::mip_limits::scale() {
+        // SAFETY: 0x20CF700 takes one job off the free list and zeros
+        // these counters. Its owner fills it synchronously (0x1B2C36..
+        // 0x1B2C7B) before submission at 0x1B2C83. The only eligibility
+        // call (0x4F9A4C8) precedes the add-entry call (0x4F9A598) that
+        // updates the counters. The verified leaf reads just these
+        // three words and never stores the pointer (MipCounts::eligible).
+        // Only this invocation's stack copy changes. The original code
+        // still reads its own limits, and add-entry gets the real job.
+        local = unsafe { eligibility_job(job, |n| scale.count(n)) };
+        local.as_ptr()
+    } else {
+        job
+    };
     let result = original(class, slot, job, target, force);
-    larp_hle::texevents::mips::eligible(
-        class as u32,
-        slot as u16,
-        job as usize,
-        target as u8,
-        force as u8 != 0,
-        result as u8 != 0,
-    );
+    #[cfg(feature = "diagnostics")]
+    larp_hle::texevents::mips::eligible(class, slot, job as usize, target, force != 0, result != 0);
     result
+}
+
+/// # Safety
+/// The three counters of the job being filled are initialized and readable
+/// by the calling thread. No other job bytes need to be initialized.
+unsafe fn eligibility_job(job: *const u32, count: impl Fn(u32) -> u32) -> [u32; 0x94 / 4] {
+    const ENTRIES: usize = 0x70 / 4;
+    const PAGES: usize = 0x74 / 4;
+    const FRESH: usize = 0x90 / 4;
+    let mut local = [0; 0x94 / 4];
+    // SAFETY: only the fields named in the contract, never job padding.
+    unsafe {
+        local[FRESH] = count(job.add(FRESH).read_unaligned());
+        local[ENTRIES] = count(job.add(ENTRIES).read_unaligned());
+        local[PAGES] = job.add(PAGES).read_unaligned();
+    }
+    local
+}
+
+#[test]
+fn eligibility_job_only_transforms_the_two_request_counts() {
+    let mut job = [0xdead_beef; 0x94 / 4];
+    job[0x70 / 4] = 1536;
+    job[0x74 / 4] = 1025;
+    job[0x90 / 4] = 381;
+    let before = job;
+    // SAFETY: the fixture owns all three counters for the duration of the call.
+    let local = unsafe { eligibility_job(job.as_ptr(), |n| n / 3) };
+    assert_eq!(job, before);
+    let mut expected = [0; 0x94 / 4];
+    expected[0x70 / 4] = 512;
+    expected[0x74 / 4] = 1025;
+    expected[0x90 / 4] = 127;
+    assert_eq!(local, expected);
 }
 
 /// In place of `tex_stream_budget_lower_caps(&saved, shortfall, lo, hi)`.
@@ -2602,16 +2790,18 @@ extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
     original(owner, band)
 }
 
-/// Diagnostics builds: detours mip streaming's decisions and the stream
-/// records' life in the image at `base`, if it is a build we have them
-/// for, for the counts that follow each mip slot and the stream memory's
-/// state (`larp_gpu::texevents::mips`). Call before the title runs.
-#[cfg(feature = "diagnostics")]
+/// Install one eligibility detour for adaptive limits and/or diagnostics.
+/// Only diagnostics follow the other decisions. Call before the title runs.
 pub fn mip_counts(blake3_hex: &str, base: usize) {
+    let adaptive = std::env::var("LARP_ADAPTIVE_MIP_LIMITS").as_deref() == Ok("1");
+    if !adaptive && !cfg!(feature = "diagnostics") {
+        return;
+    }
     let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
-        tracing::debug!("hook: none for this build (mip counts): mip slots are not followed");
+        tracing::warn!("hook: no mip eligibility hook for this build, keeping native limits");
         return;
     };
+    #[cfg(feature = "diagnostics")]
     larp_hle::texevents::mips::hooked(larp_hle::texevents::mips::Globals {
         slots: base + m.slots,
         classes: base + m.classes,
@@ -2627,9 +2817,13 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
         mip_bias: base + m.mip_bias,
         motion: base + m.motion,
     });
-    let detours: [(&str, &larp_game::hooks::Function, usize); 7] = [
+    let eligible = ("tex_mip_request_eligible_q", &m.eligible, mip_eligible as *const () as usize);
+    #[cfg(not(feature = "diagnostics"))]
+    let detours = [eligible];
+    #[cfg(feature = "diagnostics")]
+    let detours = [
+        eligible,
         ("tex_mip_job_add_entry_q", &m.add_entry, mip_add_entry as *const () as usize),
-        ("tex_mip_request_eligible_q", &m.eligible, mip_eligible as *const () as usize),
         ("tex_stream_budget_lower_caps", &m.lower_caps, mip_lower_caps as *const () as usize),
         ("tex_stream_records_expire_q", &m.expire, mip_expire as *const () as usize),
         ("tex_stream_handle_release", &m.release, mip_release as *const () as usize),
@@ -2640,6 +2834,13 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MIP_COUNTS[i]) } {
+            Ok(()) if i == 0 && adaptive => {
+                larp_gpu::frame::mip_limits::enable();
+                tracing::info!("hook: adaptive mip limits enabled at title+{:#x}", f.rva);
+            }
+            Err(e) if i == 0 && adaptive => {
+                tracing::warn!("hook: adaptive mip limits unavailable, keeping native limits: {e}");
+            }
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (mip counts)", f.rva),
             Err(e) => tracing::debug!("hook: {name} at title+{:#x} not placed: {e} (mip counts)", f.rva),
         }

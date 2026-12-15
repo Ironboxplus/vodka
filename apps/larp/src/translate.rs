@@ -200,15 +200,16 @@ impl VertexStubs {
 
 fn check_pipeline(
     (h, stub_ps): &(Host, emit::HostShader),
+    hash: &str,
     shader: &emit::HostShader,
     stubs: &mut VertexStubs,
 ) -> Result<(), String> {
-    match shader.stage {
+    larp_gpu::pipeline::with_offline_shader(hash, shader.stage, || match shader.stage {
         HwStage::Vs => h.pipeline(shader, stub_ps).map(drop),
         HwStage::Cs => h.compute_pipeline(shader).map(drop),
         HwStage::Ms => h.mesh_pipeline(shader, stub_ps).map(drop),
         _ => h.pipeline(stubs.vertex(shader)?.as_ref(), shader).map(drop),
-    }
+    })
 }
 
 pub fn run(
@@ -272,8 +273,9 @@ pub fn run(
                 };
                 let mut checks = Checks {
                     validator: validate
-                        .then(|| Validator::load(dll.as_deref()).ok())
-                        .flatten(),
+                        .then(|| Validator::load(dll.as_deref()))
+                        .transpose()
+                        .map_err(anyhow::Error::msg)?,
                     host: device,
                     stubs: VertexStubs::default(),
                 };
@@ -281,7 +283,8 @@ pub fn run(
                     translate(job, entry.path(), &seen, &mut t, &mut checks);
                 }
                 lock(&total).merge(t);
-            });
+                Ok(())
+            })?;
         }
     }
     let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -635,7 +638,7 @@ fn check(
     if let Some(device) = checks.host
         && !larp_gpu::pipeline::left_out_on_amd(hash)
     {
-        match check_pipeline(device, &shader, &mut checks.stubs) {
+        match check_pipeline(device, hash, &shader, &mut checks.stubs) {
             Ok(()) => {
                 *counter(t, shader.stage, 3) += 1;
                 if t.list {
@@ -874,10 +877,16 @@ fn open_host<H>(pipelines: bool, make: impl FnOnce() -> Result<H, String>) -> Re
 }
 
 /// Runs `work` on `threads` threads at once, each given the one `host`.
-fn pool<H: Sync>(threads: usize, host: Option<&H>, work: impl Fn(Option<&H>) + Sync) {
+fn pool<H: Sync>(threads: usize, host: Option<&H>, work: impl Fn(Option<&H>) -> Result<()> + Sync) -> Result<()> {
+    let failure = std::sync::OnceLock::new();
     std::thread::scope(|scope| {
-        spawn_workers(scope, threads, || work(host)).expect("spawn shader worker");
-    });
+        spawn_workers(scope, threads, || {
+            if let Err(error) = work(host) {
+                let _ = failure.set(error);
+            }
+        })
+    })?;
+    failure.into_inner().map_or(Ok(()), Err)
 }
 
 /// Fast preparation and translation-only jobs still translate shader cache misses.
@@ -924,6 +933,55 @@ mod discovery;
 mod prepare;
 pub use prepare::{PrepareMode, prepare_shaders};
 
+// Adapted from readmet3xt-lab/Beer-by-Foxhound 3a862ed (GPL-3.0-or-later).
+#[derive(Default)]
+struct Skipped(BTreeMap<String, (usize, Vec<String>)>);
+
+impl Skipped {
+    const EXAMPLES: usize = 8;
+    const REASONS: usize = 40;
+
+    fn add(&mut self, error: &str, hash: blake3::Hash) {
+        let reason = error
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(160)
+            .map(|c| if c.is_ascii_digit() { '#' } else { c })
+            .collect();
+        let (count, examples) = self.0.entry(reason).or_default();
+        *count += 1;
+        // Keep the smallest hashes regardless of worker completion order.
+        let hex = hash.to_hex();
+        let name = &hex[..16];
+        if let Err(at) = examples.binary_search_by(|s| s.as_str().cmp(name))
+            && at < Self::EXAMPLES
+        {
+            examples.insert(at, name.to_owned());
+            examples.truncate(Self::EXAMPLES);
+        }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let mut reasons: Vec<_> = self.0.iter().collect();
+        // Stable sort preserves the map's alphabetical order for ties.
+        reasons.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));
+        let mut lines: Vec<_> = reasons
+            .iter()
+            .take(Self::REASONS)
+            .map(|(why, (count, examples))| {
+                let more = if *count > examples.len() { ", ..." } else { "" };
+                format!("skipped      {count} x {why} ({}{more})", examples.join(", "))
+            })
+            .collect();
+        if reasons.len() > Self::REASONS {
+            lines.push(format!("skipped      and {} more reasons", reasons.len() - Self::REASONS));
+        }
+        lines
+    }
+}
+
 fn input_files(paths: &[PathBuf]) -> impl Iterator<Item = walkdir::DirEntry> {
     paths.iter().flat_map(walkdir::WalkDir::new).filter_map(Result::ok).filter(|entry| {
         entry.file_type().is_file() && entry.metadata().is_ok_and(|m| m.len() <= MAX_FILE)
@@ -933,6 +991,41 @@ fn input_files(paths: &[PathBuf]) -> impl Iterator<Item = walkdir::DirEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skipped_groups_offsets_and_sorts_by_count_then_reason() {
+        let mut skipped = Skipped::default();
+        assert!(skipped.lines().is_empty());
+        skipped.add("unknown stage", blake3::hash(b"a"));
+        skipped.add("opcode 12 at 40\nextra detail", blake3::hash(b"b"));
+        skipped.add("opcode 15 at 96", blake3::hash(b"c"));
+        skipped.add("missing entry", blake3::hash(b"d"));
+        let lines = skipped.lines();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("skipped      2 x opcode ## at ## ("));
+        assert!(lines[1].starts_with("skipped      1 x missing entry ("));
+        assert!(lines[2].starts_with("skipped      1 x unknown stage ("));
+    }
+
+    #[test]
+    fn skipped_caps_reasons_and_selects_the_same_sorted_hashes_in_any_order() {
+        let mut skipped = Skipped::default();
+        let mut hashes: Vec<_> = (0u8..12).map(|n| blake3::hash(&[n])).collect();
+        hashes.sort_by_key(|h| *h.as_bytes());
+        for &hash in hashes.iter().rev() {
+            skipped.add("common", hash);
+        }
+        for ch in 'A'..='Z' {
+            for prefix in ["left", "right"] {
+                skipped.add(&format!("{prefix} {ch}"), blake3::hash(&[ch as u8]));
+            }
+        }
+        let lines = skipped.lines();
+        let names: Vec<_> = hashes[..8].iter().map(|h| h.to_hex()[..16].to_owned()).collect();
+        assert_eq!(lines[0], format!("skipped      12 x common ({}, ...)", names.join(", ")));
+        assert_eq!(lines.len(), 41);
+        assert_eq!(lines[40], "skipped      and 13 more reasons");
+    }
 
     /// Stands in for the host device: counts how many are made.
     struct Device(u32);
@@ -950,7 +1043,8 @@ mod tests {
         for _ in 0..2 {
             pool(8, host.as_ref(), |h| {
                 lock(&seen).push(h.map(|d| (std::ptr::from_ref(d) as usize, d.0)));
-            });
+                Ok(())
+            }).unwrap();
         }
         assert_eq!(made.load(Ordering::Relaxed), 1, "one device for the whole run");
         let seen = seen.into_inner().unwrap();
@@ -969,7 +1063,21 @@ mod tests {
         pool::<Device>(3, None, |host| {
             assert!(host.is_none());
             calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn one_worker_failing_validator_initialization_fails_the_batch() {
+        let calls = AtomicUsize::new(0);
+        let result = pool::<Device>(3, None, |_| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                anyhow::bail!("validator initialization failed");
+            }
+            Ok(())
         });
+        assert_eq!(result.unwrap_err().to_string(), "validator initialization failed");
         assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 
@@ -1001,7 +1109,8 @@ mod tests {
             // SAFETY: both output pointers refer to live, distinct pointer-sized integers.
             unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
             reserved.set(high - low).unwrap();
-        });
+            Ok(())
+        }).unwrap();
         assert_eq!(reserved.into_inner(), Some(12 << 20), "unexpected worker stack reservation");
     }
 

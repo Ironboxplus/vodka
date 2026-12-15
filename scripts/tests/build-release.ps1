@@ -1,8 +1,10 @@
-# Run with Windows PowerShell. Exercises the real packager without Cargo, DXC or NSIS.
+# Run with Windows PowerShell and Python 3.10+. No Cargo, DXC, NSIS or network required.
 $ErrorActionPreference = 'Stop'
 $temp = [IO.Path]::GetTempPath()
 $fixture = Join-Path $temp ('vodka-package-[local]-' + [guid]::NewGuid().ToString('N'))
 $packager = Join-Path $fixture 'scripts\build-release.ps1'
+$mirror = Join-Path $PSScriptRoot '..\publish-mirror.ps1'
+$mirrorArgs = @{ Tag = 'v1.2.3'; Dist = Join-Path $fixture 'dist'; CheckAssets = $true }
 $target = Join-Path $fixture 'target'
 
 function Set-FixtureFile([string]$Name, [string]$Content) {
@@ -15,6 +17,16 @@ function Set-FixtureFile([string]$Name, [string]$Content) {
 function git {
     if ($args[2] -eq 'rev-parse') { return 'a' * 40 }
     & git.exe @args
+}
+
+function Assert-MirrorFailure([string]$Pattern) {
+    try {
+        & $mirror @mirrorArgs
+    } catch {
+        if ($_.Exception.Message -notmatch $Pattern) { throw }
+        return
+    }
+    throw "Expected mirror asset validation to fail with '$Pattern'."
 }
 
 function Assert-PackageFailure([string]$Pattern) {
@@ -44,6 +56,7 @@ try {
     $linux = @('linux/setup.sh', 'linux/run.sh', 'linux/common.sh', 'linux/README.md')
     foreach ($file in $linux) { Set-FixtureFile $file 'fixture' }
     Set-FixtureFile 'linux/build.sh' 'source only'
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\..\linux\package.py') -Destination (Join-Path $fixture 'linux\package.py')
     $rust = 'crates/larp-gpu/src/retired_shaders.rs'
     $list = 'const RETIRED: &[&str] = &['
     Set-FixtureFile $rust ($list + " // ignored`n" + '"aaaaaaaaaaaaaaaa.pixel",];')
@@ -53,11 +66,30 @@ try {
         Set-FixtureFile "shaders/replace/$shader.hlsl" 'fixture'
         Set-FixtureFile "target/shader-replace/$shader.dxil" ('0' * 32)
     }
+    $sidecars = foreach ($suffix in 'cbvs', 'srvs', 'tsrvs', 'tuavs') {
+        $name = "bbbbbbbbbbbbbbbb.compute.$suffix"
+        Set-FixtureFile "shaders/replace/$name" $suffix
+        Set-FixtureFile "target/shader-replace/$name" $suffix
+        "shader-replace/$name"
+    }
     Set-FixtureFile "target/$odName" ('2' * 32)
     Set-FixtureFile 'target/shader-replace/nvidia-od/bbbbbbbbbbbbbbbb.compute.dxil' 'unrelated'
     $id = 'VODKA-BUILD-ID:aaaaaaaaaaaa-20260101000000;'
     Set-FixtureFile 'target/x86_64-pc-windows-msvc/release/vodka.exe' $id
     Set-FixtureFile 'target/launcher/release/larp-launcher.exe' $id
+    $native = Join-Path $target 'linux launcher'
+    $header = [byte[]]::new(64)
+    $header[0] = 127
+    [Text.Encoding]::ASCII.GetBytes('ELF').CopyTo($header, 1)
+    $header[4] = 2
+    $header[5] = 1
+    $header[6] = 1
+    $header[16] = 3
+    $header[18] = 62
+    $stamp = $id + 'VODKA-SOURCE:' + ('a' * 40) + ':1.2.3;'
+    $elf = [byte[]]($header + [Text.Encoding]::ASCII.GetBytes($stamp))
+    [IO.File]::WriteAllBytes($native, $elf)
+    $linuxBuild = @{ LinuxLauncher = $native; LinuxLauncherSha256 = (Get-FileHash -LiteralPath $native).Hash }
     & git.exe init --quiet $fixture
     if ($LASTEXITCODE) { throw 'Fixture git init failed.' }
     # Ignore only the baseline files and outputs. New inputs must remain visible.
@@ -126,7 +158,7 @@ try {
         $scripts = @($archive.Entries.FullName -like 'linux/*')
         if (Compare-Object $linux $scripts) { throw "Unexpected Linux files: $scripts" }
         $shaders = @($archive.Entries.FullName -like 'shader-replace/*')
-        $expected = @('shader-replace/bbbbbbbbbbbbbbbb.compute.dxil', "shader-replace/$shadow.dxil", $odName)
+        $expected = @('shader-replace/bbbbbbbbbbbbbbbb.compute.dxil', "shader-replace/$shadow.dxil", $odName) + $sidecars
         if (Compare-Object $expected $shaders) {
             throw "Unexpected packaged shaders: $shaders"
         }
@@ -135,6 +167,48 @@ try {
             if ($reader.ReadToEnd() -ne ('2' * 32)) { throw 'Wrong Blackwell shader in ZIP.' }
         } finally { $reader.Dispose() }
     } finally { $archive.Dispose() }
+
+    # An old archive on disk must not join a Windows-only mirror upload.
+    $linuxName = 'vodka-linux-x86_64.tar.gz'
+    $linuxArchive = Join-Path $fixture "dist\$linuxName"
+    Set-FixtureFile "dist/$linuxName" 'old archive'
+    $assets = @(& $mirror @mirrorArgs)
+    if (Compare-Object @('vodka-win64.zip', 'SHA256SUMS.txt') $assets) { throw "Unexpected Windows assets: $assets" }
+
+    foreach ($bad in @(
+        @{},
+        @{ LinuxLauncher = "$native.missing"; LinuxLauncherSha256 = $linuxBuild.LinuxLauncherSha256 },
+        @{ LinuxLauncher = $native; LinuxLauncherSha256 = '0' * 64 },
+        @{ LinuxLauncher = $native; LinuxLauncherSha256 = $linuxBuild.LinuxLauncherSha256; BuildId = 'aaaaaaaaaaaa-20260101000001' }
+    )) {
+        try {
+            & $packager -TargetDir $target -SkipBuild -SkipInstaller -WithLinux @bad
+            throw 'A broken launcher was packaged'
+        } catch {
+            if ($_.Exception.Message -notmatch 'Pass -LinuxLauncher|Missing Linux Tauri launcher|SHA-256 mismatch|BuildId differs') { throw }
+        }
+        if ([IO.File]::ReadAllText($linuxArchive) -ne 'old archive') { throw 'Failed build replaced the archive' }
+    }
+    & $packager -TargetDir $target -SkipBuild -SkipInstaller -WithLinux @linuxBuild
+    $sums = @(Get-Content -LiteralPath (Join-Path $fixture 'dist\SHA256SUMS.txt'))
+    $expectedSums = @(
+        "$((Get-FileHash -LiteralPath $zip).Hash)  vodka-win64.zip"
+        "$((Get-FileHash -LiteralPath $linuxArchive).Hash)  $linuxName"
+    )
+    if (Compare-Object $expectedSums $sums) { throw "Incorrect combined sums: $sums" }
+    $assets = @(& $mirror @mirrorArgs)
+    if (Compare-Object @('vodka-win64.zip', $linuxName, 'SHA256SUMS.txt') $assets) { throw "Unexpected combined assets: $assets" }
+    $entries = @(python -B -c "import sys, tarfile; print(*tarfile.open(sys.argv[1]).getnames(), sep='\n')" $linuxArchive)
+    if ($LASTEXITCODE -or 'vodka/vodka-launcher' -notin $entries -or
+        @($entries -like '*launcher*').Count -ne 1 -or @($entries -like '*.py').Count -ne 0 -or
+        (Compare-Object @($expected | ForEach-Object { "vodka/$_" }) @($entries -like 'vodka/shader-replace/*.*'))) {
+        throw "Incorrect Linux archive: $entries"
+    }
+    [IO.File]::Delete($linuxArchive)
+    Assert-MirrorFailure 'Missing .*vodka-linux-x86_64\.tar\.gz'
+    # A valid ZIP digest elsewhere in SHA256SUMS.txt must not validate this archive.
+    Copy-Item -LiteralPath $zip -Destination $linuxArchive
+    Assert-MirrorFailure 'does not match vodka-linux-x86_64\.tar\.gz'
 
     $odPath = Join-Path $fixture "target/$odName"
     Remove-Item -LiteralPath $odPath
@@ -152,6 +226,7 @@ try {
     Assert-PackageFailure 'Move .*nvidia-od.*bbbbbbbbbbbbbbbb'
     Remove-Item -LiteralPath (Join-Path $fixture $extra)
     & $packager -TargetDir $target -SkipBuild -SkipInstaller
+    if (Test-Path -LiteralPath $linuxArchive) { throw 'Stale Linux package survived.' }
 
     Set-FixtureFile $lock ("[[package]]`n$package" -replace '1\.2\.3', '1.2.4')
     Assert-PackageFailure 'Versions disagree: .*Cargo\.lock=1\.2\.4'

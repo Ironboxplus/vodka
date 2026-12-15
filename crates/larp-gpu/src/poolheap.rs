@@ -63,6 +63,8 @@
 //!
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`); with room, nothing here is used.
+//! Even when sharing, the previous scene colour sampled by water gets
+//! disjoint memory by default where the budget permits ([`AliasPolicy`]).
 //!
 //! Lock order: [`STATE`] is taken under a texture's own lock
 //! (`crate::resource` `hosted`); a buffer's copy asks for its place with no
@@ -82,13 +84,11 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY_HIGH,
-    D3D12_RESIDENCY_PRIORITY_MINIMUM, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
     D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE,
-    D3D12_TILED_RESOURCES_TIER_2, D3D12_TILED_RESOURCES_TIER_3, ID3D12Device1, ID3D12Heap, ID3D12Object,
-    ID3D12Pageable, ID3D12Resource,
+    D3D12_TILED_RESOURCES_TIER_2, D3D12_TILED_RESOURCES_TIER_3, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -164,7 +164,6 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 #[derive(Default)]
 struct ResetViews {
     after: u64,
-    drain_sub: u64,
     keys: HashSet<u64>,
 }
 
@@ -174,22 +173,11 @@ impl ResetViews {
             self.keys.extend(layout.released.drain(..));
             // Rapid successive resets share a pass after the last one's grace period.
             self.after = self.after.max(frame.saturating_add(3));
-            self.drain_sub = 0;
         }
     }
 
     fn take(&mut self, frame: u64, (started, finished): (u64, u64)) -> Option<HashSet<u64>> {
-        if self.keys.is_empty() || frame < self.after {
-            return None;
-        }
-        // Non-blocking drain: once the 3-frame recording grace window passes,
-        // no future submission can reference the superseded layout. Record the
-        // newest started submission once and wait passively until `finished`
-        // catches up (no full CPU+GPU `settle()` stall).
-        if self.drain_sub == 0 {
-            self.drain_sub = started;
-        }
-        if finished < self.drain_sub {
+        if self.keys.is_empty() || frame < self.after || started != finished {
             return None;
         }
         Some(std::mem::take(self).keys)
@@ -306,304 +294,13 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
-        Ok(()) => {
-            track(resource, heap);
-            true
-        }
+        Ok(()) => true,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!(error = %e, "alias pool: a resource placed in its heap could not be made to hold the heap: made on its own (said once)"));
             false
         }
     }
-}
-
-/// A heap a frame reset left behind ([`left_behind`]), until the host
-/// destroys it. Identified by unique monotonic `heap_id` (not raw COM pointer)
-/// so COM address reuse cannot ABA-match a newly created heap.
-struct Left {
-    heap_id: u64,
-    at: std::time::Instant,
-    /// The last submission started when it was left behind, and how many
-    /// of [`LET_GO_AFTER`] were done.
-    started: u64,
-    let_go: usize,
-}
-
-static LEFT: Mutex<Vec<Left>> = Mutex::new(Vec::new());
-/// The host copies placed in a layout's heap that the host has not
-/// destroyed, by a number each: `(heap_id, resource_raw)` (keys only: never
-/// dereferenced).
-static ALIVE: Mutex<Option<HashMap<u64, (u64, usize)>>> = Mutex::new(None);
-/// The layouts' heaps the host has not destroyed: by unique `heap_id` -> `(raw, bytes)`,
-/// plus a reverse lookup `raw -> heap_id` for live heaps so `track()` only tracks
-/// alias-pool heaps (ignoring `ownedslab` heaps that reuse `poolheap::hold`).
-static HEAPS_ALIVE: Mutex<Option<(HashMap<u64, (usize, u64)>, HashMap<usize, u64>)>> = Mutex::new(None);
-static NEXT: AtomicU64 = AtomicU64::new(1);
-
-/// True if a live tracked copy with COM address `raw` still belongs to alias-pool
-/// heap `heap_id`. Called by `HostHeap::unmake_showing` while holding `kept[index]`'s
-/// lock (so `raw` cannot die or be recycled during this check), closing raw-pointer ABA.
-pub(crate) fn still_alive_on_heap(heap_id: u64, raw: usize) -> bool {
-    ALIVE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|a| a.values().any(|&(hid, r)| hid == heap_id && r == raw))
-}
-
-/// When the host slots that still show a host copy in a heap left behind
-/// are made null ([`let_go`]), in seconds after: once the lists recorded
-/// before the frame reset have run, and again for what was made of a
-/// record in between.
-const LET_GO_AFTER: [u64; 6] = [2, 6, 12, 30, 60, 120];
-
-/// `LARP_ALIAS_LET_GO=0` leaves the slots as they are.
-fn let_go_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_LET_GO"))
-}
-
-/// Once a second (`crate::hostmem` `second`). The heaps a frame reset left
-/// behind hold nothing the title has: every object of the layout was ended,
-/// and what keeps a host copy, and through it the heap, is a host
-/// descriptor slot that showed it and that the title neither freed nor
-/// wrote again (`crate::descriptor::host` `HostHeap::kept` holds what a slot
-/// shows, so that a shader's read of a slot the title left finds memory).
-/// [`LET_GO_AFTER`] seconds after the reset, with every submission started
-/// by then finished, those slots are made null
-/// (`crate::descriptor::unmake_showing`): the host copies go, and the heap
-/// with the last of them. A read of such a slot then finds zeros where it
-/// found a target of the size before.
-pub(crate) fn second() {
-    if !let_go_enabled() {
-        return;
-    }
-    let finished = crate::host::finished();
-    let due: Vec<(u64, u64)> = {
-        let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
-        let mut due = Vec::new();
-        for l in left.iter_mut() {
-            if let Some(&after) = LET_GO_AFTER.get(l.let_go)
-                && l.at.elapsed().as_secs() >= after
-                && finished >= l.started
-            {
-                l.let_go += 1;
-                due.push((l.heap_id, after));
-            }
-        }
-        due
-    };
-    for (heap_id, after) in due {
-        // Collected and the lock let go first: a copy that goes below takes
-        // itself out of `ALIVE` (`Tracked::release`). `HostHeap::unmake_showing`
-        // re-verifies each candidate via `still_alive_on_heap(heap_id, raw)`
-        // while holding `kept[index]` to prevent COM pointer reuse ABA.
-        let resources: std::collections::HashSet<usize> = ALIVE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map_or_else(Default::default, |a| a.values().filter(|k| k.0 == heap_id).map(|k| k.1).collect());
-        if resources.is_empty() {
-            continue;
-        }
-        let slots = crate::descriptor::unmake_showing(heap_id, &resources);
-        if slots > 0 {
-            tracing::info!(
-                "alias pool: {after} s after the title placed the pool anew a heap left behind still held {} host copies: {slots} \
-                 host slots that showed one were made null (LARP_ALIAS_LET_GO=0 leaves them)",
-                resources.len()
-            );
-        }
-    }
-}
-
-/// Private data of a placed host copy or of a layout's heap, whose last
-/// release, the host's when it destroys the object, takes it out of
-/// [`ALIVE`] or [`HEAPS_ALIVE`]: a minimal COM object, as `crate::hostmem`'s
-/// tag.
-#[repr(C)]
-struct Tracked {
-    methods: &'static TrackedMethods,
-    refs: std::sync::atomic::AtomicU32,
-    id: u64,
-    heap: bool,
-}
-
-#[repr(C)]
-struct TrackedMethods {
-    query: unsafe extern "system" fn(*mut std::ffi::c_void, *const windows::core::GUID, *mut *mut std::ffi::c_void) -> windows::core::HRESULT,
-    add_ref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
-    release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
-}
-
-static TRACKED: TrackedMethods = TrackedMethods { query: Tracked::query, add_ref: Tracked::add_ref, release: Tracked::release };
-
-impl Tracked {
-    unsafe extern "system" fn query(
-        this: *mut std::ffi::c_void,
-        iid: *const windows::core::GUID,
-        out: *mut *mut std::ffi::c_void,
-    ) -> windows::core::HRESULT {
-        if out.is_null() {
-            return windows::Win32::Foundation::E_POINTER;
-        }
-        // SAFETY: the caller's pointers; `this` is a live `Tracked`.
-        unsafe {
-            if !iid.is_null() && *iid == windows::core::IUnknown::IID {
-                Tracked::add_ref(this);
-                *out = this;
-                return windows::Win32::Foundation::S_OK;
-            }
-            *out = std::ptr::null_mut();
-        }
-        windows::Win32::Foundation::E_NOINTERFACE
-    }
-
-    unsafe extern "system" fn add_ref(this: *mut std::ffi::c_void) -> u32 {
-        // SAFETY: a live `Tracked`.
-        unsafe { &*this.cast::<Tracked>() }.refs.fetch_add(1, Relaxed) + 1
-    }
-
-    unsafe extern "system" fn release(this: *mut std::ffi::c_void) -> u32 {
-        // SAFETY: a live `Tracked`.
-        let left = unsafe { &*this.cast::<Tracked>() }.refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) - 1;
-        if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `attach`.
-            let tracked = unsafe { Box::from_raw(this.cast::<Tracked>()) };
-            if tracked.heap {
-                let gone = HEAPS_ALIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|(by_id, by_ptr)| {
-                    let removed = by_id.remove(&tracked.id);
-                    if let Some((raw, _)) = removed
-                        && by_ptr.get(&raw) == Some(&tracked.id)
-                    {
-                        by_ptr.remove(&raw);
-                    }
-                    removed
-                });
-                if let Some((_raw, bytes)) = gone {
-                    let was_left = {
-                        let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
-                        left.iter().position(|l| l.heap_id == tracked.id).map(|i| left.swap_remove(i))
-                    };
-                    if let Some(l) = was_left {
-                        tracing::info!(
-                            "alias pool: a heap left behind, {} MB, went back to the system {:.0} s after the title placed the pool anew",
-                            bytes >> 20,
-                            l.at.elapsed().as_secs_f32()
-                        );
-                    }
-                }
-            } else if let Some(alive) = ALIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                alive.remove(&tracked.id);
-            }
-        }
-        left
-    }
-}
-
-/// Gives `object` a [`Tracked`] of number `id` as private data. Returns `true`
-/// if attachment succeeded.
-fn attach(object: &ID3D12Object, id: u64, heap: bool) -> bool {
-    // {5C1A7D0E-93B4-4F2A-8D61-2E7B40C9A3F5}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x5c1a7d0e_93b4_4f2a_8d61_2e7b40c9a3f5);
-    let tracked = Box::into_raw(Box::new(Tracked { methods: &TRACKED, refs: std::sync::atomic::AtomicU32::new(1), id, heap }));
-    // SAFETY: a COM object of ours, its first field its method table; the
-    // `IUnknown` made here owns the reference it was made with.
-    let unknown = unsafe { windows::core::IUnknown::from_raw(tracked.cast()) };
-    // SAFETY: a plain call on a live object; the host takes a reference of
-    // its own and releases it when it destroys the object. On a refusal
-    // `unknown` goes here and takes the entry out again.
-    unsafe { object.SetPrivateDataInterface(&KEY, &unknown) }.is_ok()
-}
-
-/// `resource`, a host copy placed in `heap`, is in [`ALIVE`] until the host
-/// destroys it — only when `heap` is a tracked alias-pool heap (ignoring
-/// `ownedslab` heaps that reuse `poolheap::hold`).
-fn track(resource: &ID3D12Resource, heap: &ID3D12Heap) {
-    let Some(heap_id) = HEAPS_ALIVE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|(_, by_ptr)| by_ptr.get(&(heap.as_raw() as usize)).copied())
-    else {
-        return;
-    };
-    let Ok(object) = resource.cast::<ID3D12Object>() else {
-        return;
-    };
-    let id = NEXT.fetch_add(1, Relaxed);
-    ALIVE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(id, (heap_id, resource.as_raw() as usize));
-    let _ = attach(&object, id, false);
-}
-
-/// `heap`, a layout's, is in [`HEAPS_ALIVE`] until the host destroys it.
-fn track_heap(heap: &ID3D12Heap, bytes: u64) {
-    let Ok(object) = heap.cast::<ID3D12Object>() else {
-        return;
-    };
-    let id = NEXT.fetch_add(1, Relaxed);
-    let raw = heap.as_raw() as usize;
-    {
-        let mut g = HEAPS_ALIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let (by_id, by_ptr) = g.get_or_insert_with(|| (HashMap::new(), HashMap::new()));
-        by_id.insert(id, (raw, bytes));
-        by_ptr.insert(raw, id);
-    }
-    let _ = attach(&object, id, true);
-}
-
-/// The heaps of `layouts`, which the title's frame reset left behind (a
-/// change of the upscaler's mode or of the resolution in the world makes
-/// one), are put at the lowest residency priority. A heap lives until the
-/// last host copy placed in it is destroyed, and some outlive the reset: a
-/// run that changed the upscaler's mode held 1,438 MB of the old pool beside
-/// 1,622 MB of the new one. Made at HIGH ([`lay_out`]), such a heap stayed
-/// on the card and the system moved what the frame does use to the PC's
-/// memory instead: a frame a second, with no way back. At MINIMUM it is the
-/// first thing the system moves off the card; [`second`] then lets go of
-/// what holds it.
-fn left_behind(layouts: &[Layout]) {
-    let heaps: Vec<&ID3D12Heap> = layouts.iter().flat_map(|l| &l.heaps).collect();
-    if heaps.is_empty() {
-        return;
-    }
-    let dev1 = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok());
-    let (at, started) = (std::time::Instant::now(), crate::host::started());
-    let (mut all, mut lowered) = (0, 0);
-    for heap in &heaps {
-        // SAFETY: a plain query of a live heap.
-        let bytes = unsafe { heap.GetDesc() }.SizeInBytes;
-        all += bytes;
-        if let Some(dev1) = &dev1
-            && let Ok(pageable) = heap.cast::<ID3D12Pageable>()
-        {
-            let objects = [Some(pageable)];
-            let priorities = [D3D12_RESIDENCY_PRIORITY_MINIMUM];
-            // SAFETY: one live heap and its one priority.
-            if unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) }.is_ok() {
-                lowered += 1;
-            }
-        }
-        if let Some(heap_id) = HEAPS_ALIVE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|(_, by_ptr)| by_ptr.get(&(heap.as_raw() as usize)).copied())
-        {
-            LEFT.lock().unwrap_or_else(|e| e.into_inner()).push(Left { heap_id, at, started, let_go: 0 });
-        }
-    }
-    tracing::info!(
-        "alias pool: the title placed the pool anew: {} heap(s) of the layout before, {} MB, stay until the last host copy in them \
-         goes; {lowered} put at the lowest residency priority",
-        heaps.len(),
-        all >> 20
-    );
 }
 
 /// The description of a host buffer of `size` bytes, as
@@ -643,19 +340,11 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         // them.
         let live = crate::regions::pool_ranges();
         let frame = crate::frame::current();
-        let mut left = Vec::new();
-        let mut kept = Vec::with_capacity(s.layouts.len());
-        for mut l in std::mem::take(&mut s.layouts) {
-            s.reset.add(&mut l, placement, frame);
-            if l.placement == placement && live.contains(&l.range) {
-                kept.push(l);
-            } else {
-                left.push(l);
-            }
-        }
-        s.layouts = kept;
+        s.layouts.retain_mut(|l| {
+            s.reset.add(l, placement, frame);
+            l.placement == placement && live.contains(&l.range)
+        });
         RESET_AFTER.store(s.reset.after, Release);
-        left_behind(&left);
         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
         if s.refused.contains(&(range.0, range.1, placement)) {
             return None;
@@ -805,6 +494,122 @@ enum Why {
     NoHeap,
 }
 
+/// Adapted from ka1qux/clancy-larp adae0edb. Even a whole-page overlap
+/// can destroy the previous frame's R11G11B10 scene colour. Keep the
+/// format separate on both packers, without disabling sharing globally.
+/// The existing byte and HDR limits can only restrict sharing further.
+#[derive(Clone, Debug)]
+struct AliasPolicy {
+    own: Vec<i32>,
+    whole: Vec<i32>,
+    min: f64,
+    automatic: bool,
+}
+
+impl AliasPolicy {
+    fn new(own: Option<&str>, whole: Option<&str>, min: Option<&str>) -> Self {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+        let formats = |text: &str| {
+            text.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|v| v.parse::<i32>().ok()).collect()
+        };
+        Self {
+            // Explicitly empty disables just this rule, leaving the older safeguards intact.
+            own: own.map_or_else(|| vec![DXGI_FORMAT_R11G11B10_FLOAT.0], formats),
+            whole: whole.map_or_else(Vec::new, formats),
+            // VODKA already gives each member its own memory on roomy cards.
+            // Do not raise the global overlap threshold on tight budgets.
+            min: min.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0),
+            automatic: own.is_none(),
+        }
+    }
+
+    fn current() -> &'static Self {
+        static POLICY: std::sync::LazyLock<AliasPolicy> = std::sync::LazyLock::new(|| {
+            AliasPolicy::new(
+                std::env::var("LARP_ALIAS_OWN").ok().as_deref(),
+                std::env::var("LARP_ALIAS_WHOLE").ok().as_deref(),
+                std::env::var("LARP_ALIAS_SHARE_MIN").ok().as_deref(),
+            )
+        });
+        &POLICY
+    }
+
+    /// Count distinct shared guest pages against the smaller member's
+    /// original page count. The tile packer also indexes pages directly,
+    /// so denying a pair in the matrix alone would not keep it apart.
+    fn sharing(
+        &self,
+        formats: &[i32],
+        pages: &mut [Vec<[usize; 2]>],
+        by_page: &HashMap<[usize; 2], Vec<usize>>,
+        tiled: bool,
+    ) -> Vec<Vec<bool>> {
+        let n = pages.len();
+        let mut shares = vec![vec![false; n]; n];
+        let own: Vec<_> = formats.iter().map(|f| self.own.contains(f)).collect();
+        if self.min == 0.0 && self.whole.is_empty() {
+            // Usual path. Preserve the original page walk without
+            // calculating fractions or looking up each member's pages.
+            for there in by_page.values() {
+                for &i in there {
+                    if own[i] {
+                        if tiled {
+                            pages[i].clear();
+                        }
+                    } else {
+                        for &j in there {
+                            shares[i][j] = i != j && !own[j];
+                        }
+                    }
+                }
+            }
+            return shares;
+        }
+        let whole: Vec<_> = formats.iter().map(|f| self.whole.contains(f)).collect();
+        let mut detach = own.clone();
+        let mut counts = vec![0usize; n];
+        for i in 0..n {
+            if own[i] {
+                continue;
+            }
+            counts.fill(0);
+            for page in &pages[i] {
+                for &j in &by_page[page] {
+                    counts[j] += 1;
+                }
+            }
+            for j in i + 1..n {
+                if own[j] || counts[j] == 0 {
+                    continue;
+                }
+                let smaller = if pages[i].len() <= pages[j].len() { i } else { j };
+                let fraction = counts[j] as f64 / pages[smaller].len() as f64;
+                let min = if whole[i] || whole[j] { 1.0 } else { self.min };
+                if fraction >= min {
+                    shares[i][j] = true;
+                    shares[j][i] = true;
+                } else {
+                    detach[smaller] = true;
+                }
+            }
+        }
+        if tiled {
+            for (indices, detach) in pages.iter_mut().zip(detach) {
+                if detach {
+                    indices.clear();
+                }
+            }
+        }
+        shares
+    }
+
+    fn fits(&self, memory: Option<crate::cardmem::Figures>, bytes: u64) -> bool {
+        !self.automatic || memory.is_some_and(|f| {
+            bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve())
+        })
+    }
+}
+
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
 /// kind: targets, other textures, buffers.
 fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
@@ -820,6 +625,27 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
+    let policy = AliasPolicy::current();
+    match try_layout(members, range, placement, policy) {
+        Err(Why::NoHeap) if policy.automatic
+            && members.range(range.0..range.1).any(|(_, m)| policy.own.contains(&m.desc.Format.0)) =>
+        {
+            // Retry before publishing any places. Never fall straight to
+            // a committed allocation for *every* member on an 8 GiB card.
+            tracing::warn!("alias pool: retrying without automatic R11G11B10 isolation");
+            let fallback = AliasPolicy { own: Vec::new(), automatic: false, ..policy.clone() };
+            try_layout(members, range, placement, &fallback)
+        }
+        result => result,
+    }
+}
+
+fn try_layout(
+    members: &BTreeMap<usize, Member>,
+    range: (usize, usize),
+    placement: u64,
+    policy: &AliasPolicy,
+) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
     // (The pages come in address order.)
@@ -906,14 +732,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             spans,
         });
     }
-    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
-    for there in by_page.values() {
-        for &i in there {
-            for &j in there {
-                shares[i][j] = i != j;
-            }
-        }
-    }
+    let formats: Vec<_> = ones.iter().map(|o| o.desc.Format.0).collect();
+    let mut shares = policy.sharing(&formats, &mut pages_of, &by_page, tiled);
     // Issue #215 / larpcity #1816 (hasmangreg, ivorycrayon): two alias-pool members
     // that share a console physical page usually overlap on only part of their bytes,
     // and the title reads retained bytes from the non-overlapping part even across an
@@ -925,15 +745,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     // the shoreline RGBA32F UAV and R11G11B10_FLOAT RT+UAV have incompatible opaque
     // native layouts when only partially overlapping — keep them disjoint on both
     // the tiled (#5693) and placed packers.
-    // `LARP_ALIAS_OVERLAP_LIMIT=strict` explicitly requests exact-backing placed
-    // packing (so override `tiled` when `Strict` is explicitly requested).
-    let mode = alias_overlap_mode();
-    let tiled = tiled && mode != OverlapMode::Strict;
-    let spans: Vec<&[([usize; 2], usize, usize)]> = ones.iter().map(|o| o.spans.as_slice()).collect();
-    let need_common = (!tiled && mode == OverlapMode::Limit)
-        || (!tiled && (0..ones.len()).any(|i| ((i + 1)..ones.len()).any(|j| shares[i][j] && is_shoreline_float_pair(&ones[i].desc, &ones[j].desc))));
-    let common = if need_common { common_bytes(&spans) } else { Vec::new() };
-    let pair_common = |a: &One, b: &One| -> u64 {
+    let limit_overlap = !tiled && alias_overlap_limit();
+    let common_bytes = |a: &One, b: &One| -> u64 {
         let mut total = 0u64;
         for &(pa, a0, a1) in &a.spans {
             for &(pb, b0, b1) in &b.spans {
@@ -952,10 +765,10 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
             let (a, b) = (&ones[i], &ones[j]);
             let conflict = if tiled {
-                incompatible_tiled_2d_pair((&a.desc, a.bytes), (&b.desc, b.bytes), || pair_common(a, b))
+                incompatible_tiled_2d_pair((&a.desc, a.bytes), (&b.desc, b.bytes), || common_bytes(a, b))
             } else {
                 is_shoreline_float_pair(&a.desc, &b.desc)
-                    && incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common[i][j])
+                    && incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common_bytes(a, b))
             };
             if !conflict {
                 continue;
@@ -976,9 +789,34 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     if isolated != 0 {
         tracing::info!(isolated, "alias pool: separated partially overlapping HDR textures in the tiled heap");
     }
+    let common: Vec<Vec<u64>> = if limit_overlap {
+        let mut on_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
+        for (i, one) in ones.iter().enumerate() {
+            for &(page, lo, hi) in &one.spans {
+                on_page.entry(page).or_default().push((i, lo, hi));
+            }
+        }
+        let mut c = vec![vec![0u64; ones.len()]; ones.len()];
+        for there in on_page.values() {
+            for &(i, a0, a1) in there {
+                for &(j, b0, b1) in there {
+                    if i != j && a1.min(b1) > a0.max(b0) {
+                        c[i][j] += (a1.min(b1) - a0.max(b0)) as u64;
+                    }
+                }
+            }
+        }
+        c
+    } else {
+        Vec::new()
+    };
     let heaps_n = if one_heap { 1 } else { 3 };
     let mut tile_maps: Vec<Option<Arc<[u32]>>> = vec![None; ones.len()];
     let (offsets, placed) = if tiled {
+        // Tiles (module comment, "Tiled"): what cannot be reserved (depth
+        // and stencil, which the host refuses in tiles; a 3D texture under
+        // the third tier) is placed whole in the same heap
+        // (larpcity/larp#5693).
         let whole: Vec<bool> = ones
             .iter()
             .map(|o| {
@@ -995,20 +833,46 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         }
         placed.push((0, top * PAGE as u64, usize::MAX));
         (offsets, vec![placed])
-    } else if mode != OverlapMode::Pages {
-        let backing = if mode == OverlapMode::Strict { backing_groups(&spans) } else { Vec::new() };
-        let slots: Vec<Slot> =
-            ones.iter().map(|o| Slot { size: o.size, alignment: o.alignment, heap: o.heap, address: o.address }).collect();
-        pack_with(&slots, heaps_n, |i, j, overlap| {
-            shares[i][j]
-                && may_overlap(
-                    mode,
-                    overlap,
-                    common.get(i).map_or(0, |c| c[j]),
-                    (ones[i].bytes, ones[i].size, backing.get(i).copied().flatten()),
-                    (ones[j].bytes, ones[j].size, backing.get(j).copied().flatten()),
-                )
-        })
+    } else if limit_overlap {
+        // Largest first, each at the lowest offset (0, or the end of one
+        // placed) where everything placed that it would overlap shares a page
+        // with it, by no more than the common-byte limit above.
+        let allow = |i: usize, j: usize| -> u64 {
+            let (a, b) = (&ones[i], &ones[j]);
+            let common = common[i][j];
+            if incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common) {
+                return 0;
+            }
+            allowed_overlap(common, a.bytes, a.size, b.bytes, b.size)
+        };
+        let mut order: Vec<usize> = (0..ones.len()).collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
+        let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+        let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
+        let mut offsets = vec![0u64; ones.len()];
+        for &i in &order {
+            let one = &ones[i];
+            let there = &mut placed[one.heap];
+            let at = ends[one.heap]
+                .iter()
+                .map(|&end| end.next_multiple_of(one.alignment))
+                .find(|&at| {
+                    there.iter().all(|&(from, to, j)| {
+                        to <= at
+                            || from >= at + one.size
+                            || (shares[i][j] && to.min(at + one.size) - from.max(at) <= allow(i, j))
+                    })
+                })
+                .unwrap_or(0);
+            offsets[i] = at;
+            there.push((at, at + one.size, i));
+            let end = at + one.size;
+            let ends = &mut ends[one.heap];
+            if let Err(spot) = ends.binary_search(&end) {
+                ends.insert(spot, end);
+            }
+        }
+        (offsets, placed)
     } else {
         let packed: Vec<Packed> = ones
             .iter()
@@ -1021,14 +885,27 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     } else {
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
-    let mut heaps: Vec<ID3D12Heap> = Vec::new();
-    let mut held = 0u64;
-    for (n, there) in placed.iter().enumerate() {
+    let heap_size = |there: &[(u64, u64, usize)]| {
         let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
         let alignment =
             there.iter().map(|p| ones.get(p.2).map_or(PAGE as u64, |o| o.alignment)).max().unwrap_or(PAGE as u64);
+        (top.next_multiple_of(alignment), alignment)
+    };
+    let protected_bytes = ones.iter().filter(|o| policy.own.contains(&o.desc.Format.0)).map(|o| o.size).sum::<u64>();
+    if protected_bytes != 0 && policy.automatic {
+        let bytes = placed.iter().map(|there| heap_size(there).0).sum::<u64>();
+        let memory = crate::cardmem::fresh_figures();
+        if !policy.fits(memory, bytes) {
+            tracing::info!(bytes, ?memory, "alias pool: isolated layout cannot confirm streaming headroom");
+            return Err(Why::NoHeap);
+        }
+    }
+    let mut heaps: Vec<ID3D12Heap> = Vec::new();
+    let mut held = 0u64;
+    for (n, there) in placed.iter().enumerate() {
+        let (size, alignment) = heap_size(there);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: top.next_multiple_of(alignment),
+            SizeInBytes: size,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: alignment,
             Flags: flags[n],
@@ -1040,12 +917,11 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             tracing::warn!(
                 error = ?made.err(),
                 bytes = desc.SizeInBytes,
-                "alias pool: no heap for its host copies: each gets memory of its own"
+                "alias pool: could not allocate the shared heap"
             );
             return Err(Why::NoHeap);
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
-        track_heap(&heap, desc.SizeInBytes);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         // larpcity #3789 / #4650: the pool's members are the title's render targets and
         // depth buffers. Left at WDDM's default priority on cards under 10 GiB, this heap
@@ -1073,6 +949,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     LAST[2].store(held, Relaxed);
     // Once a layout (a few a run): at info, as the card memory summary.
     tracing::info!(
+        own_formats = ?policy.own, whole_formats = ?policy.whole, minimum = policy.min, protected_bytes,
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
          own each, {} MB in {} heap(s) of {} (the title's pages: {} MB), members overlapping only where the title has \
          them share a page",
@@ -1332,158 +1209,16 @@ fn alias_pool_high() -> bool {
     })
 }
 
-/// How far two alias-pool members that share a console page may overlap on the host.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OverlapMode {
-    /// Anywhere (`LARP_ALIAS_OVERLAP_LIMIT=0`, the layout before issue #215).
-    Pages,
-    /// By no more than their common console bytes scaled to host size (default;
-    /// issue #215 / larpcity #1816).
-    Limit,
-    /// Only where the title backs both with exactly the same bytes
-    /// (`LARP_ALIAS_OVERLAP_LIMIT=strict`, issue #322).
-    Strict,
-}
-
-fn overlap_mode_from(value: Option<&str>) -> OverlapMode {
-    match value.map(str::trim) {
-        Some("0") => OverlapMode::Pages,
-        Some(v) if v.eq_ignore_ascii_case("strict") => OverlapMode::Strict,
-        _ => OverlapMode::Limit,
-    }
-}
-
-/// `LARP_ALIAS_OVERLAP_LIMIT`: unset or anything else is [`OverlapMode::Limit`],
-/// `0` is [`OverlapMode::Pages`], `strict` is [`OverlapMode::Strict`].
-fn alias_overlap_mode() -> OverlapMode {
-    static MODE: std::sync::OnceLock<OverlapMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        let value = std::env::var_os("LARP_ALIAS_OVERLAP_LIMIT");
-        let mode = overlap_mode_from(value.as_deref().and_then(|v| v.to_str()));
-        tracing::info!(
-            on = mode != OverlapMode::Pages,
-            ?mode,
-            "alias pool: common-byte overlap limit (LARP_ALIAS_OVERLAP_LIMIT)"
-        );
-        mode
+/// Whether alias-pool host overlaps are bounded to each pair's common console bytes
+/// (`LARP_ALIAS_OVERLAP_LIMIT`: unset or anything but `0` is on; issue #215 / larpcity #1816).
+fn alias_overlap_limit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_ALIAS_OVERLAP_LIMIT")
+            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
+        tracing::info!(on, "alias pool: common-byte overlap limit (LARP_ALIAS_OVERLAP_LIMIT)");
+        on
     })
-}
-
-/// Whether two members that share a console page may overlap by `overlap`
-/// host bytes under `mode`, given their `common` console bytes and, for each,
-/// its console bytes, host size and backing group ([`backing_groups`]).
-fn may_overlap(
-    mode: OverlapMode,
-    overlap: u64,
-    common: u64,
-    a: (u64, u64, Option<usize>),
-    b: (u64, u64, Option<usize>),
-) -> bool {
-    match mode {
-        OverlapMode::Pages => true,
-        OverlapMode::Limit => overlap <= allowed_overlap(common, a.0, a.1, b.0, b.1),
-        OverlapMode::Strict => a.2.is_some() && a.2 == b.2,
-    }
-}
-
-/// For members given as their console spans (physical page, first and end
-/// byte within it), the console bytes each pair has in common: the
-/// intersection of their byte ranges on every page both are on.
-fn common_bytes(spans: &[&[([usize; 2], usize, usize)]]) -> Vec<Vec<u64>> {
-    let mut on_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
-    for (i, s) in spans.iter().enumerate() {
-        let mut v: Vec<([usize; 2], usize, usize)> = s.iter().copied().filter(|&(_, lo, hi)| hi > lo).collect();
-        v.sort_unstable();
-        let mut merged: Vec<([usize; 2], usize, usize)> = Vec::with_capacity(v.len());
-        for (page, lo, hi) in v {
-            match merged.last_mut() {
-                Some(last) if last.0 == page && lo <= last.2 => last.2 = last.2.max(hi),
-                _ => merged.push((page, lo, hi)),
-            }
-        }
-        for (page, lo, hi) in merged {
-            on_page.entry(page).or_default().push((i, lo, hi));
-        }
-    }
-    let mut c = vec![vec![0u64; spans.len()]; spans.len()];
-    for there in on_page.values() {
-        for &(i, a0, a1) in there {
-            for &(j, b0, b1) in there {
-                if i != j && a1.min(b1) > a0.max(b0) {
-                    c[i][j] += (a1.min(b1) - a0.max(b0)) as u64;
-                }
-            }
-        }
-    }
-    c
-}
-
-/// Members the title backs with exactly the same console bytes get the same
-/// group (`None`: backed with none). Each member's spans are taken as the
-/// set of bytes they cover, so the order of its pages and a page it has
-/// twice do not matter.
-fn backing_groups(spans: &[&[([usize; 2], usize, usize)]]) -> Vec<Option<usize>> {
-    let mut groups: HashMap<Vec<([usize; 2], usize, usize)>, usize> = HashMap::new();
-    spans
-        .iter()
-        .map(|s| {
-            let mut v: Vec<([usize; 2], usize, usize)> = s.iter().copied().filter(|&(_, lo, hi)| hi > lo).collect();
-            v.sort_unstable();
-            let mut merged: Vec<([usize; 2], usize, usize)> = Vec::with_capacity(v.len());
-            for (page, lo, hi) in v {
-                match merged.last_mut() {
-                    Some(last) if last.0 == page && lo <= last.2 => last.2 = last.2.max(hi),
-                    _ => merged.push((page, lo, hi)),
-                }
-            }
-            if merged.is_empty() {
-                return None;
-            }
-            let next = groups.len();
-            Some(*groups.entry(merged).or_insert(next))
-        })
-        .collect()
-}
-
-/// A member as the generalized overlap packer sees it.
-struct Slot {
-    size: u64,
-    alignment: u64,
-    heap: usize,
-    address: usize,
-}
-
-/// Packs `slots` into `heaps` heaps, largest first, each at the lowest offset
-/// (0, or the end of one placed) where every placed member it would overlap
-/// lets it: `allow(i, j, overlapped bytes)`.
-#[allow(clippy::type_complexity)]
-fn pack_with(slots: &[Slot], heaps: usize, allow: impl Fn(usize, usize, u64) -> bool) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>) {
-    let mut order: Vec<usize> = (0..slots.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(slots[i].size), slots[i].address));
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps];
-    let mut offsets = vec![0u64; slots.len()];
-    for &i in &order {
-        let one = &slots[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| {
-                there.iter().all(|&(from, to, j)| {
-                    to <= at || from >= at + one.size || allow(i, j, to.min(at + one.size) - from.max(at))
-                })
-            })
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
-        }
-    }
-    (offsets, placed)
 }
 
 /// Quick format/dimension/flag check for the shoreline RGBA32F UAV and
@@ -1565,6 +1300,105 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
 }
 
 #[cfg(test)]
+mod alias_policy_tests {
+    use super::*;
+    use crate::cardmem::Figures;
+
+    fn fixture(policy: AliasPolicy, tiled: bool) -> (Vec<Vec<[usize; 2]>>, Vec<Vec<bool>>) {
+        // The first two share all their pages. The third shares only
+        // one, and the last is disjoint from all the others.
+        let mut pages = vec![
+            vec![[0, 1], [0, 2]],
+            vec![[0, 1], [0, 2]],
+            vec![[0, 2], [0, 3]],
+            vec![[1, 2]],
+        ];
+        let mut by_page = HashMap::new();
+        for (i, here) in pages.iter().enumerate() {
+            for &page in here {
+                by_page.entry(page).or_insert_with(Vec::new).push(i);
+            }
+        }
+        let shares = policy.sharing(&[26, 10, 28, 28], &mut pages, &by_page, tiled);
+        (pages, shares)
+    }
+
+    #[test]
+    fn water_copy_is_disjoint_in_placed_and_tiled_layouts() {
+        let policy = AliasPolicy::new(None, None, None);
+        assert_eq!(policy.own, [26]);
+        assert!(policy.automatic);
+        let p = PAGE as u64;
+        let (_, placed) = fixture(policy.clone(), false);
+        assert!(placed[0].iter().all(|&v| !v));
+        assert!(placed.iter().all(|row| !row[0]));
+        assert!(placed[1][2] && placed[2][1]);
+        let sizes = [(2 * p, p), (2 * p, p), (2 * p, p), (p, p)];
+        let packed: Vec<_> = sizes.iter().enumerate().map(|(address, &(size, alignment))| {
+            Packed { size, alignment, heap: 0, address }
+        }).collect();
+        let (offsets, _) = pack(&packed, &placed, 1);
+        assert_eq!(offsets, [0, 2 * p, 2 * p, 4 * p]);
+        let (pages, tiled) = fixture(policy, true);
+        assert_eq!(tiled, placed);
+        for whole in [[false; 4], [false, true, false, false], [true, false, false, false]] {
+            let (offsets, maps, _) = tile_layout(&sizes, &whole, &pages, &tiled);
+            let tiles = |i: usize| {
+                maps[i].clone().unwrap_or_else(|| {
+                    let from = (offsets[i] / p) as u32;
+                    (from..from + (sizes[i].0 / p) as u32).collect()
+                })
+            };
+            let water = tiles(0);
+            for i in 1..4 {
+                assert!(tiles(i).iter().all(|t| !water.contains(t)));
+            }
+        }
+    }
+
+    #[test]
+    fn empty_own_restores_sharing_and_explicit_lists_override_the_default() {
+        let (pages, baseline) = fixture(AliasPolicy::new(Some(""), None, None), true);
+        assert!(pages.iter().all(|p| !p.is_empty()));
+        assert!(baseline[0][1] && baseline[0][2] && baseline[1][2]);
+        assert!(baseline[3].iter().all(|&v| !v));
+        let policy = AliasPolicy::new(Some("10, 28  invalid"), Some("26"), None);
+        assert_eq!(policy.own, [10, 28]);
+        let (_, shares) = fixture(policy, true);
+        assert!(shares.iter().flatten().all(|&v| !v));
+        let (_, forced) = fixture(AliasPolicy::new(Some("26"), Some("26"), Some("0")), true);
+        assert!(!forced[0][1] && forced[1][2]);
+    }
+
+    #[test]
+    fn whole_and_fraction_thresholds_use_the_original_guest_page_counts() {
+        let (pages, shares) = fixture(AliasPolicy::new(Some(""), Some("26"), None), true);
+        assert!(shares[0][1] && !shares[0][2] && shares[1][2]);
+        assert!(pages[0].is_empty() || pages[2].is_empty());
+        for (setting, partial) in [("0.5", true), ("0.51", false), ("2", false), ("-1", true), ("NaN", true)] {
+            let (_, shares) = fixture(AliasPolicy::new(Some(""), None, Some(setting)), true);
+            assert!(shares[0][1]);
+            assert_eq!(shares[0][2], partial);
+            assert_eq!(shares[1][2], partial);
+            assert!(shares[3].iter().all(|&v| !v));
+        }
+    }
+
+    #[test]
+    fn automatic_isolation_keeps_streaming_reserve_on_an_eight_gib_card() {
+        let auto = AliasPolicy::new(None, None, None);
+        let memory = Figures { system: 8 << 30, budget: 7 << 30, used: 5 << 30 };
+        let room = memory.target() - memory.used - memory.reserve();
+        assert!(auto.fits(Some(memory), room));
+        assert!(!auto.fits(Some(memory), room + 1));
+        assert!(!auto.fits(Some(Figures { used: 8 << 30, ..memory }), 1));
+        assert!(!auto.fits(None, 1));
+        let forced = AliasPolicy::new(Some("26"), None, None);
+        assert!(forced.fits(None, 1));
+    }
+}
+
+#[cfg(test)]
 mod reset_tests {
     use super::*;
 
@@ -1604,113 +1438,7 @@ mod reset_tests {
 
 #[cfg(test)]
 mod overlap_tests {
-    use super::{
-        OverlapMode, PAGE, Slot, allowed_overlap, backing_groups, common_bytes, incompatible_float_alias,
-        incompatible_tiled_2d_pair, may_overlap, overlap_mode_from, pack_with, tile_layout,
-    };
-
-    const K: usize = 1 << 10;
-    type Span = ([usize; 2], usize, usize);
-
-    fn slot(size_k: u64, address: usize) -> Slot {
-        Slot { size: size_k << 10, alignment: 64 << 10, heap: 0, address }
-    }
-
-    fn lay(spans: &[Vec<Span>], sizes_k: &[u64], mode: OverlapMode) -> Vec<(u64, u64)> {
-        let refs: Vec<&[Span]> = spans.iter().map(Vec::as_slice).collect();
-        let n = spans.len();
-        let mut shares = vec![vec![false; n]; n];
-        for i in 0..n {
-            for j in 0..n {
-                shares[i][j] = i != j && spans[i].iter().any(|a| spans[j].iter().any(|b| a.0 == b.0));
-            }
-        }
-        let bytes: Vec<u64> = spans.iter().map(|s| s.iter().map(|&(_, lo, hi)| (hi - lo) as u64).sum()).collect();
-        let common = common_bytes(&refs);
-        let groups = backing_groups(&refs);
-        let slots: Vec<Slot> = sizes_k.iter().enumerate().map(|(i, &k)| slot(k, 0x1000_0000 + i * 0x100_0000)).collect();
-        let (offsets, _) = pack_with(&slots, 1, |i, j, overlap| {
-            shares[i][j]
-                && may_overlap(mode, overlap, common[i][j], (bytes[i], slots[i].size, groups[i]), (bytes[j], slots[j].size, groups[j]))
-        });
-        offsets.iter().zip(&slots).map(|(&at, s)| (at, at + s.size)).collect()
-    }
-
-    fn overlap(a: (u64, u64), b: (u64, u64)) -> u64 {
-        a.1.min(b.1).saturating_sub(a.0.max(b.0))
-    }
-
-    fn page(n: usize) -> [usize; 2] {
-        [0, n]
-    }
-
-    #[test]
-    fn mode_parses_from_the_variable() {
-        assert_eq!(overlap_mode_from(None), OverlapMode::Limit);
-        assert_eq!(overlap_mode_from(Some("1")), OverlapMode::Limit);
-        assert_eq!(overlap_mode_from(Some(" 0 ")), OverlapMode::Pages);
-        assert_eq!(overlap_mode_from(Some("strict")), OverlapMode::Strict);
-        assert_eq!(overlap_mode_from(Some("STRICT")), OverlapMode::Strict);
-    }
-
-    #[test]
-    fn common_bytes_intersect_within_each_shared_page() {
-        let a: Vec<Span> = vec![(page(0), 0, 64 * K), (page(1), 0, 32 * K)];
-        let b: Vec<Span> = vec![(page(1), 16 * K, 64 * K), (page(2), 0, 64 * K)];
-        let c = common_bytes(&[&a, &b]);
-        assert_eq!(c[0][1], 16 * K as u64);
-        assert_eq!(c[1][0], 16 * K as u64);
-        assert_eq!(c[0][0], 0);
-    }
-
-    #[test]
-    fn limit_puts_the_overlap_where_the_console_has_none() {
-        let a: Vec<Span> = (0..4).map(|p| (page(p), 0, 64 * K)).collect();
-        let b: Vec<Span> = vec![(page(3), 0, 64 * K)];
-        let spans = [a, b];
-        let limited = lay(&spans, &[256, 64], OverlapMode::Limit);
-        assert_eq!(limited[0], (0, 256 << 10));
-        assert_eq!(limited[1], (0, 64 << 10));
-        let strict = lay(&spans, &[256, 64], OverlapMode::Strict);
-        assert_eq!(overlap(strict[0], strict[1]), 0);
-    }
-
-    #[test]
-    fn limit_refuses_more_than_the_common_bytes() {
-        let a: Vec<Span> = (0..4).map(|p| (page(p), 0, 64 * K)).collect();
-        let b: Vec<Span> = vec![(page(3), 0, 64 * K), (page(4), 0, 64 * K)];
-        let spans = [a, b];
-        let limited = lay(&spans, &[256, 128], OverlapMode::Limit);
-        assert_eq!(overlap(limited[0], limited[1]), 0);
-        let pages = lay(&spans, &[256, 128], OverlapMode::Pages);
-        assert_eq!(overlap(pages[0], pages[1]), 128 << 10);
-    }
-
-    #[test]
-    fn strict_still_shares_members_backed_alike() {
-        let a: Vec<Span> = vec![(page(5), 0, 64 * K), (page(6), 0, 64 * K)];
-        let b: Vec<Span> = vec![(page(6), 0, 64 * K), (page(5), 0, 32 * K), (page(5), 32 * K, 64 * K)];
-        let strict = lay(&[a, b], &[128, 128], OverlapMode::Strict);
-        assert_eq!(strict[0], strict[1]);
-    }
-
-    #[test]
-    fn strict_keeps_a_contained_member_apart() {
-        let a: Vec<Span> = vec![(page(0), 0, 64 * K), (page(1), 0, 64 * K)];
-        let b: Vec<Span> = vec![(page(1), 0, 64 * K)];
-        let strict = lay(&[a, b], &[128, 64], OverlapMode::Strict);
-        assert_eq!(overlap(strict[0], strict[1]), 0);
-    }
-
-    #[test]
-    fn members_without_a_common_page_never_overlap() {
-        let a: Vec<Span> = vec![(page(0), 0, 64 * K)];
-        let b: Vec<Span> = vec![(page(1), 0, 64 * K)];
-        for mode in [OverlapMode::Pages, OverlapMode::Limit, OverlapMode::Strict] {
-            let laid = lay(&[a.clone(), b.clone()], &[64, 64], mode);
-            assert_eq!(overlap(laid[0], laid[1]), 0, "{mode:?}");
-        }
-    }
+    use super::{allowed_overlap, incompatible_float_alias, incompatible_tiled_2d_pair, tile_layout, PAGE};
 
     #[test]
     fn shoreline_float_views_cannot_share_a_partial_allocation() {
@@ -1785,6 +1513,7 @@ mod overlap_tests {
         let p = PAGE as u64;
         let sizes = [(4 * p, p), (2 * p, p)];
         let whole = [false, false];
+        // Member 1 detached from shared guest page indices and `shares` cleared.
         let pages_of = vec![vec![[0, 0], [0, 1], [0, 2], [0, 3]], Vec::new()];
         let shares = vec![vec![false; 2]; 2];
         let (_offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);

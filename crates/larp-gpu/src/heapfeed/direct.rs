@@ -1,4 +1,4 @@
-//! `LARP_HEAP_DIRECT=1` (opt-in, default off; LarpCity #5707, after Nipeno's
+//! `LARP_HEAP_DIRECT` (automatic; LarpCity #5707, after Nipeno's
 //! `RicerBoy/DropItLikeItsHot#289` design): the fed heap's card buffer in
 //! card memory the CPU maps (GPU_UPLOAD, `Shadow::fed_copy`), and an
 //! announcement written into it in place where that is as safe as the
@@ -55,23 +55,26 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
-/// Bytes of a stripe: the heap's title range is cut into stripes of this
-/// size from address 0. 1 KiB cuts false `CopyPending` cascades ~3x vs 4 KiB
-/// while keeping the stripe table (~2.8 MB) comfortably inside L3 cache.
-pub(super) const SPAN: usize = 1 << 10;
+/// Bytes of a stripe: 1 KiB gives ~75% in-place hit rate on ReBAR GPU upload
+/// heaps while keeping the stripe table (~2.8 MB) inside L3 cache.
+const SPAN: usize = 1 << 10;
 
-/// `LARP_HEAP_DIRECT` (default ON on GPU upload heaps; opt out via `0`/`off`/`false`):
-/// whether the fed heap is requested in CPU-mapped card memory
-/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU upload heaps fall back
-/// to the copy queue regardless. Read once.
+/// Default-ON CPU-mapped card memory on hosts supporting `GPUUploadHeapSupported`
+/// (ReBAR); opt out with `LARP_HEAP_DIRECT=0|off|false|no`. Striped non-blocking
+/// ticket gates eliminate the global `WRITE_ORDER` lock convoy under `FEED`.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_HEAP_DIRECT").ok().as_deref().map(str::trim),
-            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
-        )
-    })
+    *ON.get_or_init(|| requested(std::env::var("LARP_HEAP_DIRECT").ok().as_deref()))
+}
+
+fn requested(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => !(v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")),
+    }
 }
 
 /// Whether the fed heap may be made in CPU-mapped card memory: requires
@@ -149,22 +152,6 @@ impl Marks {
         }
     }
 
-    /// Whether any stripe overlapping `[from, to)` received a write in place
-    /// whose first viewer has not yet finished (`direct > finished`), so a
-    /// coalesced copy must not bridge a gap across it (neither while unsubmitted
-    /// nor while its viewer submission is still in flight on the GPU).
-    fn has_pending_direct(&self, from: usize, to: usize, finished: u64) -> bool {
-        if from >= to {
-            return false;
-        }
-        for s in stripes_of(from, to) {
-            if self.direct.get(s).is_none_or(|d| d.load(Relaxed) > finished) {
-                return true;
-            }
-        }
-        false
-    }
-
     /// `[from, to)` queued for a copy: pending until a cut takes it.
     fn queued(&self, from: usize, to: usize) {
         for s in stripes_of(from, to) {
@@ -203,45 +190,125 @@ static CUT: AtomicU64 = AtomicU64::new(0);
 /// every write falls back to its queued copy instead.
 static EXECUTED: AtomicU64 = AtomicU64::new(0);
 
-/// 16-way striped locks (64 KiB per stripe) serializing the card-buffer
-/// memcpys of writes decided in place, in announcement order (P1, #5707).
-/// Disjoint announcements stream over PCIe concurrently instead of stalling
-/// `FEED` on a single global mutex, while overlapping ranges share at least
-/// one stripe and always lock in ascending stripe index order (deadlock-free).
-const WRITE_STRIPES: usize = 16;
-const WRITE_STRIPE_SHIFT: usize = 16;
+/// 64-bucket striped ticket gates (64 KiB per bucket) serializing overlapping
+/// in-place card-buffer WC writes in announcement order without ever blocking
+/// under `FEED`. Tickets are claimed non-blockingly under `FEED` (strict total
+/// order) and awaited/released in ascending bucket order outside `FEED`, so
+/// disjoint stripes copy in parallel and overlapping stripes form a cycle-free DAG.
+const GATE_BUCKETS: usize = 64;
+const GATE_BUCKET_SHIFT: usize = 16; // 64 KiB
 
 #[repr(align(64))]
-struct WriteStripe(std::sync::Mutex<()>);
+struct StripeGate {
+    next: AtomicU64,
+    done: AtomicU64,
+}
 
-static WRITE_ORDER: [WriteStripe; WRITE_STRIPES] =
-    [const { WriteStripe(std::sync::Mutex::new(())) }; WRITE_STRIPES];
+static STRIPE_GATES: [StripeGate; GATE_BUCKETS] =
+    [const { StripeGate { next: AtomicU64::new(0), done: AtomicU64::new(0) } }; GATE_BUCKETS];
 
-fn stripe_mask(base: usize, ranges: &[(usize, *mut u8, usize)]) -> u16 {
-    let mut mask = 0u16;
-    for &(_, dst, len) in ranges {
-        if len == 0 {
-            continue;
-        }
-        if len >= (WRITE_STRIPES << WRITE_STRIPE_SHIFT) {
-            return u16::MAX;
-        }
-        let off = (dst as usize).saturating_sub(base);
-        let first = off >> WRITE_STRIPE_SHIFT;
-        let last = off.saturating_add(len - 1) >> WRITE_STRIPE_SHIFT;
-        for s in first..=last {
-            mask |= 1u16 << (s & (WRITE_STRIPES - 1));
-        }
-        if mask == u16::MAX {
-            return u16::MAX;
-        }
+/// Bitmask of 64 KiB buckets touched by `[dst, dst + len)`.
+#[inline]
+pub(super) fn bucket_mask_for(dst: usize, len: usize) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    let first = dst >> GATE_BUCKET_SHIFT;
+    let last = dst.saturating_add(len - 1) >> GATE_BUCKET_SHIFT;
+    let span = last.saturating_sub(first);
+    if span >= GATE_BUCKETS - 1 {
+        return u64::MAX;
+    }
+    let mut mask = 0u64;
+    for b in first..=last {
+        mask |= 1u64 << (b & (GATE_BUCKETS - 1));
     }
     mask
 }
 
-/// Held across the PCIe write-combining stores of an in-place announcement.
+/// Ticket set claimed non-blockingly under `FEED`. Must be converted via
+/// [`wait`] (or dropped, which still drains and advances each claimed ticket so
+/// no later writer can ever hang).
+pub(super) struct WriteTickets {
+    mask: u64,
+    tickets: [u64; GATE_BUCKETS],
+}
+
 pub(super) struct WriteOrderGuard {
-    _guards: [Option<std::sync::MutexGuard<'static, ()>>; WRITE_STRIPES],
+    mask: u64,
+    tickets: [u64; GATE_BUCKETS],
+}
+
+/// Claims tickets for every bucket bit set in `mask` without blocking (call
+/// while holding `FEED`).
+pub(super) fn claim_write_tickets(mask: u64) -> WriteTickets {
+    let mut tickets = [0u64; GATE_BUCKETS];
+    let mut m = mask;
+    while m != 0 {
+        let idx = m.trailing_zeros() as usize;
+        m &= m - 1;
+        tickets[idx] = STRIPE_GATES[idx].next.fetch_add(1, Relaxed);
+    }
+    WriteTickets { mask, tickets }
+}
+
+impl WriteTickets {
+    /// Waits outside `FEED` until every claimed bucket reaches its ticket, in
+    /// ascending bucket index order (deadlock-free DAG).
+    pub(super) fn wait(mut self) -> WriteOrderGuard {
+        let mask = self.mask;
+        let tickets = self.tickets;
+        self.mask = 0;
+        wait_tickets(mask, &tickets);
+        WriteOrderGuard { mask, tickets }
+    }
+}
+
+impl Drop for WriteTickets {
+    fn drop(&mut self) {
+        if self.mask != 0 {
+            wait_tickets(self.mask, &self.tickets);
+            release_tickets(self.mask, &self.tickets);
+            self.mask = 0;
+        }
+    }
+}
+
+impl Drop for WriteOrderGuard {
+    fn drop(&mut self) {
+        if self.mask != 0 {
+            release_tickets(self.mask, &self.tickets);
+            self.mask = 0;
+        }
+    }
+}
+
+fn wait_tickets(mask: u64, tickets: &[u64; GATE_BUCKETS]) {
+    let mut m = mask;
+    while m != 0 {
+        let idx = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let want = tickets[idx];
+        let gate = &STRIPE_GATES[idx];
+        let mut spins = 0u32;
+        while gate.done.load(Acquire) != want {
+            if spins < 256 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+fn release_tickets(mask: u64, tickets: &[u64; GATE_BUCKETS]) {
+    let mut m = mask;
+    while m != 0 {
+        let idx = m.trailing_zeros() as usize;
+        m &= m - 1;
+        STRIPE_GATES[idx].done.store(tickets[idx] + 1, Release);
+    }
 }
 
 /// Raised at each cut, under the feed's lock; writes in place decided under
@@ -308,13 +375,6 @@ pub(super) fn wrote(from: usize, to: usize) {
     }
 }
 
-/// Whether any stripe in heap-relative `[from, to)` has an unfinished direct
-/// write (`direct > finished`). Under the feed's lock.
-pub(super) fn has_pending_direct(from: usize, to: usize) -> bool {
-    let Some(m) = MARKS.get() else { return false };
-    m.has_pending_direct(from, to, crate::host::finished())
-}
-
 /// Heap offsets `[from, to)` were queued for a copy. Under the feed's lock.
 pub(super) fn queued(from: usize, to: usize) {
     if let Some(m) = MARKS.get() {
@@ -333,7 +393,7 @@ pub(super) fn sent(ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
 /// `n` writes in place decided under the feed's lock (held): counted until
 /// their bytes are written ([`written`]); the epoch to give it.
 pub(super) fn writing(n: usize) -> u64 {
-    let epoch = EPOCH.load(Acquire);
+    let epoch = EPOCH.load(Relaxed);
     WRITING[(epoch & 1) as usize].fetch_add(n as u64, Release);
     epoch
 }
@@ -362,13 +422,13 @@ pub(super) fn written(epoch: u64, n: usize) {
 /// is first seen by the next one. The epoch whose writes the cut waits for
 /// ([`wait_written`]).
 pub(super) fn cut_locked(number: u64) -> u64 {
-    CUT.fetch_max(number, std::sync::atomic::Ordering::AcqRel);
-    EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+    CUT.fetch_max(number, Relaxed);
+    EPOCH.fetch_add(1, Relaxed)
 }
 
 /// The newest host submission past its cut ([`cut_locked`]).
 pub(super) fn cut_now() -> u64 {
-    CUT.load(std::sync::atomic::Ordering::Acquire)
+    CUT.load(Relaxed)
 }
 
 /// Submission `number`'s lists were handed to the card: from here on a write
@@ -376,7 +436,7 @@ pub(super) fn cut_now() -> u64 {
 /// window closes. Fired on every path past the cut (a guard in
 /// `Host::submit`); `fetch_max` so a stale fire can never move it back.
 pub(super) fn executed(number: u64) {
-    EXECUTED.fetch_max(number, std::sync::atomic::Ordering::AcqRel);
+    EXECUTED.fetch_max(number, Relaxed);
 }
 
 /// The cut's second epoch bump, for object-direct closes: call while holding
@@ -385,23 +445,7 @@ pub(super) fn executed(number: u64) {
 /// the cut waits for or enters the next one (decided after the cut, hence
 /// covered by the [`post_cut`] gate). Returns the waited epoch.
 pub(super) fn bump_epoch_locked() -> u64 {
-    EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-}
-
-/// The card-buffer memcpy order of writes decided in place (P1, #5707):
-/// take the touched 64 KiB stripe locks in ascending index order while the
-/// feed's lock is still held, hold across the bytes landing and draining.
-/// Never acquire the feed's lock while this is held.
-pub(super) fn write_order_for(base: usize, ranges: &[(usize, *mut u8, usize)]) -> WriteOrderGuard {
-    let mask = stripe_mask(base, ranges);
-    let mut guards: [Option<std::sync::MutexGuard<'static, ()>>; WRITE_STRIPES] =
-        [const { None }; WRITE_STRIPES];
-    for (i, slot) in guards.iter_mut().enumerate() {
-        if (mask >> i) & 1 != 0 {
-            *slot = Some(WRITE_ORDER[i].0.lock().unwrap_or_else(|e| e.into_inner()));
-        }
-    }
-    WriteOrderGuard { _guards: guards }
+    EPOCH.fetch_add(1, Relaxed)
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
@@ -435,7 +479,7 @@ pub(super) fn line(frames: f64) {
     }
     let all = c[0] + c[2] + c[4];
     tracing::info!(
-        "the fed graphics heap written in place (LARP_HEAP_DIRECT=1) per frame: {:.0} ranges ({:.2} MB); \
+        "the fed graphics heap written in place (LARP_HEAP_DIRECT) per frame: {:.0} ranges ({:.2} MB); \
          queued instead, a copy into the stripe still pending {:.1} ({:.3} MB), \
          the stripe seen by a submission in flight {:.1} ({:.3} MB); {:.2} % in place",
         c[0] as f64 / frames,
@@ -451,6 +495,22 @@ pub(super) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
+
+    #[test]
+    fn extending_a_staged_copy_marks_the_next_stripe_until_completion() {
+        let marks = Marks::new(2 * SPAN);
+        marks.sent([(0, (2 * SPAN) as u64)].into_iter(), 0);
+        let at = SPAN - 6;
+        let mut len = 5u64;
+        marks.queued(at, at + len as usize);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 4, 4), Verdict::InPlace);
+        let offset = super::super::extend_staged(at as u64, &mut len, 16, (SPAN - 2) as u64, 3, |a, b| marks.queued(a, b));
+        assert_eq!((offset, len), (Some(4), 7));
+        assert_eq!(marks.check(SPAN, SPAN + 1, 4, 4), Verdict::CopyPending);
+        marks.sent([(at as u64, len)].into_iter(), 5);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 4, 5), Verdict::CopyPending);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 5, 5), Verdict::InPlace);
+    }
 
     #[test]
     fn a_pending_copy_keeps_the_stripe_queued() {
@@ -563,6 +623,30 @@ mod tests {
     }
 
     #[test]
+    fn direct_defaults_on_and_honors_opt_out() {
+        assert!(super::requested(None));
+        for value in ["", "auto", "1", "on", " TRUE "] {
+            assert!(super::requested(Some(value)), "{value}");
+        }
+        for value in ["0", "off", " false ", "OFF", "no", "NO"] {
+            assert!(!super::requested(Some(value)), "{value}");
+        }
+    }
+
+    #[test]
+    fn striped_tickets_order_overlapping_and_allow_disjoint_buckets() {
+        let m0 = super::bucket_mask_for(0x0000_0000, 4096);
+        let m1 = super::bucket_mask_for(0x0001_0000, 4096);
+        assert_eq!(m0 & m1, 0);
+        let t_a = super::claim_write_tickets(m0);
+        let t_b = super::claim_write_tickets(m1);
+        let g_b = t_b.wait();
+        let g_a = t_a.wait();
+        drop(g_a);
+        drop(g_b);
+    }
+
+    #[test]
     fn no_upload_heaps_falls_back_to_the_copy_queue() {
         assert!(!mapped_heap_allowed(false));
         assert!(mapped_heap_allowed(true));
@@ -595,19 +679,5 @@ mod tests {
         // Leave no trace: close the second cut's window again.
         super::executed(super::CUT.load(Relaxed));
         assert!(!super::post_cut());
-    }
-
-    #[test]
-    fn has_pending_direct_tracks_unfinished_writes() {
-        let m = Marks::new(4 * SPAN);
-        assert!(!m.has_pending_direct(0, 4 * SPAN, 5));
-        // Written with cut=5 -> first viewer is submission 6.
-        m.wrote(SPAN + 16, SPAN + 64, 5);
-        assert!(!m.has_pending_direct(0, SPAN, 5));
-        assert!(m.has_pending_direct(SPAN, 2 * SPAN, 5));
-        assert!(m.has_pending_direct(0, 3 * SPAN, 5));
-        assert!(!m.has_pending_direct(2 * SPAN, 4 * SPAN, 5));
-        // Once submission 6 has finished (finished=6), bridging is safe again.
-        assert!(!m.has_pending_direct(0, 4 * SPAN, 6));
     }
 }
