@@ -1231,9 +1231,9 @@ mod tests {
     #[test]
     fn shared_blob_directory_keeps_both_identities_across_a_b_a() -> io::Result<()> {
         let dir = fixture("shared")?;
-        let identity = |mods: &str| {
+        let identity = |val: &str| {
             let mut p = parts();
-            p.env = blob_env([(OsString::from("LARP_MODS_DIR"), OsString::from(mods))].into_iter());
+            p.env = blob_env([(OsString::from("LARP_AMD_GLASS_PREPASS"), OsString::from(val))].into_iter());
             p.identity()
         };
         let a = identity("mods/a");
