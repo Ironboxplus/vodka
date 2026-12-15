@@ -2780,10 +2780,9 @@ const GPU_BARRIERS: u8 = 1;
 const GPU_COMMANDS: u8 = 2;
 const GPU_TWIN_SYNCED: u8 = 3;
 
-/// An open native list holds its allocator exclusively. Cap parked lists to 4
-/// so recording workers execute D3D12 `Close()` in parallel instead of piling
-/// up serial `Close()` calls on `Host::submit`'s `prep_ms` path.
-const MOST_PENDING_CLOSES: usize = 4;
+/// An open native list holds its allocator exclusively. Limit the number
+/// parked by title workers while waiting for a submission to take them.
+const MOST_PENDING_CLOSES: usize = 64;
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Timestamps per list (diagnostics); commands past them are not timed.

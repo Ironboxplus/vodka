@@ -245,10 +245,6 @@ fn submit_cut(this: This, lists: &[This]) {
         crate::submitahead::push_lists(ahead, began);
         return;
     }
-    submit_cut_now(host, this, lists);
-}
-
-fn submit_cut_now(host: &crate::host::Host, this: This, lists: &[This]) {
     let held = lock(&queue(this).held);
     let first = if held.is_empty() {
         lists
@@ -328,39 +324,22 @@ fn submit_cut_now(host: &crate::host::Host, this: This, lists: &[This]) {
     release_held(false, Releaser::Queue);
 }
 
-enum AheadKind {
-    Thin(crate::list::ThinTaken),
-    Detached {
-        head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
-        tail: crate::list::Parts,
-    },
-}
-
 /// `LARP_SUBMIT_AHEAD` (`crate::submitahead`): detached title submission sent on the layer thread.
 /// Ported from LarpCity PR #5706 (GPL-3.0-or-later), adapted to VODKA's
-/// queue (`VecDeque<Held>` with the `WAITING_LEN` mirror) and non-blocking
-/// thin-recording handoff + queue-aware `sendprep`.
+/// queue (`VecDeque<Held>` with the `WAITING_LEN` mirror).
 pub(crate) struct Ahead {
     queue: usize,
     to: usize,
-    kind: AheadKind,
+    head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    tail: crate::list::Parts,
     lists: usize,
 }
 
-// SAFETY: detached host command lists and thin `Taken` recordings are Send,
-// and the queue stays live until `release`, which drains `submitahead` first.
+// SAFETY: detached host command lists are Send, and the queue stays live until
+// `release`, which drains `submitahead` first.
 unsafe impl Send for Ahead {}
 
 impl Ahead {
-    fn from_thin(this: This, taken: crate::list::ThinTaken, lists: usize) -> Ahead {
-        Ahead {
-            queue: this as usize,
-            to: crate::queues::for_kind(queue(this).kind),
-            kind: AheadKind::Thin(taken),
-            lists,
-        }
-    }
-
     fn take(this: This, lists: &[This]) -> Ahead {
         let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
         let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
@@ -368,7 +347,8 @@ impl Ahead {
         Ahead {
             queue: this as usize,
             to: crate::queues::for_kind(queue(this).kind),
-            kind: AheadKind::Detached { head, tail },
+            head,
+            tail,
             lists: lists.len(),
         }
     }
@@ -382,20 +362,7 @@ impl Ahead {
         let Some(host) = crate::host::host() else {
             return;
         };
-        let (head, tail) = match self.kind {
-            AheadKind::Thin(taken) => {
-                let (made, _keep) = crate::list::thin_finish_taken(taken);
-                #[cfg(feature = "diagnostics")]
-                crate::passes::submitted(
-                    this as usize,
-                    queue(this).kind,
-                    made.iter().flat_map(|&l| crate::list::host_parts(l)),
-                );
-                submit_cut_now(host, this, &made);
-                return;
-            }
-            AheadKind::Detached { head, tail } => (head, tail),
-        };
+        let (head, tail) = (self.head, self.tail);
         let (now, behind) = if lock(&queue(this).held).is_empty() {
             (head, Vec::new())
         } else {
@@ -832,22 +799,6 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        // Non-blocking thin-list handoff under `LARP_SUBMIT_AHEAD`: close/mark
-        // front lists on the title thread and defer thin translation, `detach`,
-        // `sendprep`, and `Host::submit` onto `larp-submit-ahead`.
-        if !this.is_null()
-            && crate::submitahead::on()
-            && crate::list::thin_on()
-            && crate::list::thin_all_front(lists)
-        {
-            larp_tracy::title_thread_name("title: submits");
-            let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
-            let began = std::time::Instant::now();
-            let taken = crate::list::thin_take_submitted(lists);
-            let ahead = Ahead::from_thin(this, taken, lists.len());
-            crate::submitahead::push_lists(ahead, began);
-            return;
-        }
         if this.is_null() {
             crate::submitahead::drain(crate::submitahead::Drain::Other);
         }

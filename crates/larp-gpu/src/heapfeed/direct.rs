@@ -59,22 +59,23 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// heaps while keeping the stripe table (~2.8 MB) inside L3 cache.
 const SPAN: usize = 1 << 10;
 
-/// Default-ON CPU-mapped card memory on hosts supporting `GPUUploadHeapSupported`
-/// (ReBAR); opt out with `LARP_HEAP_DIRECT=0|off|false|no`. Striped non-blocking
-/// ticket gates eliminate the global `WRITE_ORDER` lock convoy under `FEED`.
+/// Opt-in CPU-mapped card memory (`LARP_HEAP_DIRECT=1|on|true|auto`). Defaults
+/// off so the 8-shard lock-free `written_sharded` path runs in parallel across
+/// all `subrender` workers without contending on `FEED` or hitting `post_cut()`
+/// copy-queue fallback cascades. Read once.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| requested(std::env::var("LARP_HEAP_DIRECT").ok().as_deref()))
 }
 
 fn requested(value: Option<&str>) -> bool {
-    match value.map(str::trim) {
-        None | Some("") => true,
-        Some(v) => !(v == "0"
-            || v.eq_ignore_ascii_case("off")
-            || v.eq_ignore_ascii_case("false")
-            || v.eq_ignore_ascii_case("no")),
-    }
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1"
+            || v.eq_ignore_ascii_case("auto")
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+    })
 }
 
 /// Whether the fed heap may be made in CPU-mapped card memory: requires
@@ -291,16 +292,12 @@ fn wait_tickets(mask: u64, tickets: &[u64; GATE_BUCKETS]) {
         let want = tickets[idx];
         let gate = &STRIPE_GATES[idx];
         let mut spins = 0u32;
-        let mut yields = 0u32;
         while gate.done.load(Acquire) != want {
             if spins < 256 {
                 spins += 1;
                 std::hint::spin_loop();
-            } else if yields < 256 {
-                yields += 1;
-                std::thread::yield_now();
             } else {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                std::thread::yield_now();
             }
         }
     }
@@ -453,9 +450,8 @@ pub(super) fn bump_epoch_locked() -> u64 {
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
-/// their bytes in the card buffer: a short spin, then yields, then 1 ms sleep
-/// backoff to avoid Windows priority-inversion starvation. The feed's lock is
-/// not held.
+/// their bytes in the card buffer: a short spin, then yields without Windows
+/// timer-tick sleep stalls. The feed's lock is not held.
 pub(super) fn wait_written(epoch: u64) {
     let writing = &WRITING[(epoch & 1) as usize];
     for _ in 0..2_000 {
@@ -464,14 +460,8 @@ pub(super) fn wait_written(epoch: u64) {
         }
         std::hint::spin_loop();
     }
-    let mut yields = 0u32;
     while writing.load(Acquire) != 0 {
-        if yields < 256 {
-            yields += 1;
-            std::thread::yield_now();
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        std::thread::yield_now();
     }
 }
 
@@ -627,13 +617,13 @@ mod tests {
     }
 
     #[test]
-    fn direct_defaults_on_and_honors_opt_out() {
-        assert!(super::requested(None));
-        for value in ["", "auto", "1", "on", " TRUE "] {
-            assert!(super::requested(Some(value)), "{value}");
-        }
-        for value in ["0", "off", " false ", "OFF", "no", "NO"] {
+    fn direct_defaults_off_and_honors_opt_in() {
+        assert!(!super::requested(None));
+        for value in ["", "0", "off", " false ", "OFF", "no", "NO"] {
             assert!(!super::requested(Some(value)), "{value}");
+        }
+        for value in ["auto", "1", "on", " TRUE "] {
+            assert!(super::requested(Some(value)), "{value}");
         }
     }
 
