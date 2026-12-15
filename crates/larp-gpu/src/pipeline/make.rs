@@ -1654,7 +1654,7 @@ fn prior_draws() -> &'static HashSet<String> {
 fn should_eager_queue(p: &Pending) -> bool {
     if p.computes()
         || p.base.is_some()
-        || p.preload_tier() != TIER_NONE
+        || p.preload_tier() == TIER_DRAWN
         || p.hot_tier.load(Ordering::Relaxed)
     {
         return true;
@@ -2093,7 +2093,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
                 return;
             }
             let genuinely_hot = p.computes()
-                || p.preload_tier() != TIER_NONE
+                || p.preload_tier() == TIER_DRAWN
                 || with_variant.contains(p.key())
                 || is_drawn
                 || p.hot_tier.load(Ordering::Relaxed)
