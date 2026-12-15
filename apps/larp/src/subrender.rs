@@ -247,6 +247,16 @@ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn split_switches_default_off_and_opt_in() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("no"), Some("false"), Some("junk")] {
+            assert!(!parse_split_opt_in(off), "{off:?}");
+        }
+        for on in [Some("1"), Some(" on "), Some("TRUE"), Some("yes")] {
+            assert!(parse_split_opt_in(on), "{on:?}");
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -2413,14 +2423,23 @@ fn lighting_boost_enabled() -> bool {
     })
 }
 
+/// Opt-in parse for the split-recording switches: on only for an explicit
+/// `1`/`true`/`on`/`yes`. Off by default since the v0.7.4 splits draw
+/// full-frame colour stripes in lit areas (#2676, #2704, #2747).
+fn parse_split_opt_in(val: Option<&str>) -> bool {
+    matches!(
+        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
 fn lighting_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+    // Unit tests drive the split code paths directly.
+    if cfg!(test) {
+        return true;
+    }
+    *ON.get_or_init(|| parse_split_opt_in(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
 }
 
 fn lighting_split_3way_enabled() -> bool {
@@ -2459,12 +2478,11 @@ fn rt_phase_boost_enabled() -> bool {
 
 fn p11_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_P11_SPLIT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+    // Unit tests drive the split code paths directly.
+    if cfg!(test) {
+        return true;
+    }
+    *ON.get_or_init(|| parse_split_opt_in(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

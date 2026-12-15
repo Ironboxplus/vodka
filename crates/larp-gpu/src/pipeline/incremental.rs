@@ -1230,8 +1230,14 @@ pub(crate) fn try_early_cutoff(
     if want_root_digest != saved_root.root_digest {
         return false;
     }
-    let lean = super::host::nvidia_lean_compute_guard(shaders, larp_shader::emit::host_nvidia())
-        || (saved_root.used_root_features & ROOT_USES_LEAN) != 0;
+    let saved_lean = (saved_root.used_root_features & ROOT_USES_LEAN) != 0;
+    let want_lean = super::host::pipeline_uses_lean_guard(shaders);
+    if want_lean != saved_lean
+        && (want_lean || super::host::nvidia_material_guard_matches(shaders))
+    {
+        return false;
+    }
+    let lean = want_lean || saved_lean;
     let mut content_hashes = Vec::with_capacity(shaders.len());
     for s in shaders {
         let translated = if lean {
@@ -1281,6 +1287,11 @@ pub(crate) fn is_pipeline_dirty(
     let use_hot = is_hot || rt.promote_all.load(Relaxed);
     let has_any_pass_bump = any_global_pass_bump || (use_hot && any_hot_pass_bump);
 
+    let want_lean = super::host::pipeline_uses_lean_guard(shaders);
+    let lean_revert_check = !want_lean
+        && larp_shader::emit::host_nvidia()
+        && super::host::nvidia_material_flicker_explicit_off()
+        && super::host::nvidia_material_guard_matches(shaders);
     let nvidia_hot_float = use_hot
         && larp_shader::emit::host_nvidia()
         && !larp_shader::emit::host_float_explicitly_set();
@@ -1292,6 +1303,8 @@ pub(crate) fn is_pipeline_dirty(
         && !rt.has_saved_global_nonzero.load(Relaxed)
         && !(use_hot && rt.has_saved_hot_nonzero.load(Relaxed))
         && !nvidia_hot_float
+        && !want_lean
+        && !lean_revert_check
     {
         return false;
     }
@@ -1324,6 +1337,11 @@ pub(crate) fn is_pipeline_dirty(
         (se, sr)
     };
 
+    let saved_lean = saved_root.is_some_and(|r| (r.used_root_features & ROOT_USES_LEAN) != 0);
+    if (want_lean && !saved_lean) || (lean_revert_check && saved_lean) {
+        DIRTY_PIPELINES.fetch_add(1, Relaxed);
+        return true;
+    }
     if nvidia_hot_float
         && (saved_root.is_none() || saved_entries.iter().any(|e| e.is_some_and(|e| e.tier == 0)))
     {

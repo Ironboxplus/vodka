@@ -6,10 +6,10 @@
 //! the immediate samplers, and directly indexed heaps.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use larp_shader::emit::host::PipelineDesc;
@@ -973,6 +973,78 @@ pub(crate) fn nvidia_lean_compute_guard(shaders: &[Arc<Shader>], host_nvidia: bo
     host_nvidia && matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
 }
 
+// #2396 / PR #2749: 948 graphics-stage character/clothing/plate/material shaders
+// that flicker/swap on NVIDIA under promoted bindings. Default ON on NVIDIA
+// (opt out with `LARP_NVIDIA_MATERIAL_FLICKER=0|off|false|no`); handled
+// per-pipeline via `ROOT_USES_LEAN` in `incremental.rs` so compute/RT and
+// non-material pipelines experience 0% rebuild.
+const MATERIAL_PROFILE: &str = include_str!("nvidia_materials.txt");
+static MATERIAL_HASHES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
+    MATERIAL_PROFILE
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .flat_map(str::split_ascii_whitespace)
+        .collect()
+});
+
+fn parse_material_flicker_opt_out(val: Option<&str>) -> bool {
+    match val.map(str::trim) {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+pub(crate) fn nvidia_material_flicker_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_material_flicker_opt_out(std::env::var("LARP_NVIDIA_MATERIAL_FLICKER").ok().as_deref()))
+}
+
+pub(crate) fn nvidia_material_flicker_explicit_off() -> bool {
+    !nvidia_material_flicker_enabled()
+}
+
+pub(crate) fn nvidia_material_guard_matches(shaders: &[Arc<Shader>]) -> bool {
+    shaders
+        .iter()
+        .any(|s| s.stage != "compute" && MATERIAL_HASHES.contains(s.hash.as_str()))
+}
+
+fn use_lean_bindings(shaders: &[Arc<Shader>], host_nvidia: bool, materials: bool) -> bool {
+    if nvidia_lean_compute_guard(shaders, host_nvidia) {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(?shaders, "v0.7.3 NVIDIA sun-tile guard active: using unpromoted bindings");
+        });
+        return true;
+    }
+    if !host_nvidia || !materials {
+        return false;
+    }
+    let matched = nvidia_material_guard_matches(shaders);
+    if matched {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(?shaders, "NVIDIA material flicker guard (#2396/#2749) active: using unpromoted bindings");
+        });
+    }
+    matched
+}
+
+pub(crate) fn pipeline_uses_lean_guard(shaders: &[Arc<Shader>]) -> bool {
+    use_lean_bindings(
+        shaders,
+        larp_shader::emit::host_nvidia(),
+        nvidia_material_flicker_enabled(),
+    )
+}
+
 /// Retry only an invalid layout that still has promotions to remove.
 /// A lean build cannot take this path again.
 fn retry_lean(can_reduce: bool, error: &windows::core::Error) -> bool {
@@ -995,13 +1067,7 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        let lean = nvidia_lean_compute_guard(shaders, larp_shader::emit::host_nvidia());
-        if lean {
-            static LOGGED: std::sync::Once = std::sync::Once::new();
-            LOGGED.call_once(|| {
-                tracing::info!(?shaders, "v0.7.3 NVIDIA sun-tile guard active: using unpromoted bindings");
-            });
-        }
+        let lean = pipeline_uses_lean_guard(shaders);
         Self::build(shaders, g, quad, false, lean)
     }
 
@@ -2397,11 +2463,43 @@ mod tests {
     }
 
     #[test]
+    fn material_profile_matches_the_tested_set_size_and_format() {
+        assert_eq!(MATERIAL_HASHES.len(), 948);
+        for hash in MATERIAL_HASHES.iter() {
+            assert_eq!(hash.len(), 16);
+            assert!(hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        }
+    }
+
+    #[test]
+    fn material_workaround_defaults_on_honors_opt_out_and_matches_graphics_stages() {
+        assert!(parse_material_flicker_opt_out(None));
+        assert!(parse_material_flicker_opt_out(Some("1")));
+        for off in ["0", "off", "false", "no", " OFF "] {
+            assert!(!parse_material_flicker_opt_out(Some(off)), "{off}");
+        }
+        let other = "0000000000000000";
+        for shaders in [
+            [guard_shader("vertex", other), guard_shader("pixel", "00ae82eaf8b736cf")],
+            [guard_shader("mesh", "099794a36fed715e"), guard_shader("pixel", other)],
+            [guard_shader("vertex", "2261729d62078bd2"), guard_shader("pixel", other)],
+        ] {
+            assert!(use_lean_bindings(&shaders, true, true));
+            assert!(!use_lean_bindings(&shaders, false, true));
+            assert!(!use_lean_bindings(&shaders, true, false));
+        }
+        assert!(!use_lean_bindings(&[guard_shader("pixel", other)], true, true));
+        assert!(!use_lean_bindings(&[guard_shader("compute", "00ae82eaf8b736cf")], true, true));
+    }
+
+    #[test]
     fn sun_tile_compute_guard_only_applies_on_nvidia() {
         for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
             let shaders = [guard_shader("compute", hash)];
-            assert!(nvidia_lean_compute_guard(&shaders, true));
-            assert!(!nvidia_lean_compute_guard(&shaders, false));
+            for materials in [false, true] {
+                assert!(use_lean_bindings(&shaders, true, materials));
+                assert!(!use_lean_bindings(&shaders, false, materials));
+            }
         }
     }
 

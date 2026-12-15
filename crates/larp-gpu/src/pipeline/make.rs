@@ -601,10 +601,7 @@ impl Pending {
                 }
                 any_lean
             } else {
-                let lean = super::host::nvidia_lean_compute_guard(
-                    &self.shaders,
-                    larp_shader::emit::host_nvidia(),
-                );
+                let lean = super::host::pipeline_uses_lean_guard(&self.shaders);
                 for s in &self.shaders {
                     let t = if lean {
                         s.unpromoted_translated(is_quad && s.stage == "pixel")
