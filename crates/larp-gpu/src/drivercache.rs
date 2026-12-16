@@ -481,9 +481,13 @@ fn run(schedule: Schedule, mut adaptive: bool) {
     }
     if proactive {
         const LOW_RAM_RETRIM_EVERY: Duration = Duration::from_secs(60);
+        const RETRIM_PHYS_FLOOR: u64 = 1 << 30; // 1 GiB
         loop {
             bursts.wait(Some(Instant::now() + LOW_RAM_RETRIM_EVERY), || inspect(None, false));
-            if trim && crate::heaps::low_ram() {
+            if trim
+                && crate::host::available_physical_ram()
+                    .is_some_and(|phys| phys < RETRIM_PHYS_FLOOR)
+            {
                 RETRIM.store(true, Ordering::Relaxed);
                 inspect(None, false);
             }

@@ -80,6 +80,11 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Unpromoted (`lean`) translation cached inline on `Shader` (eliminates
+    /// global `UNPROMOTED` mutex + `String::clone()` per draw under PR #2749).
+    unpromoted: OnceLock<Option<Translated>>,
+    /// Unpromoted (`lean`) quad-masked pixel translation.
+    unpromoted_quad: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -179,6 +184,8 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 compile_started: Default::default(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                unpromoted: OnceLock::new(),
+                unpromoted_quad: OnceLock::new(),
             });
             entry.insert(Arc::clone(&shader));
             shader
@@ -471,21 +478,15 @@ impl Shader {
 
     /// The translation with no binding promoted out of its tables
     /// (`larp_shader::emit::with_promote_cbvs_disabled`) and no replacement:
-    /// the stage's smallest set of root parameters. Stored in a side table so
-    /// `struct Shader`'s layout stays unchanged across parallel workers.
+    /// the stage's smallest set of root parameters. Stored directly on `Shader`
+    /// in a lock-free `OnceLock` so `Stage::translated()` never locks or
+    /// allocates on hot `lean=true` draw paths (PR #2749).
     #[inline(always)]
     pub(crate) fn unpromoted_translated(&self, quad: bool) -> Option<&Translated> {
         if self.container.is_empty() {
             return self.translated();
         }
-        static UNPROMOTED: std::sync::LazyLock<
-            Mutex<HashMap<(String, &'static str, bool), &'static OnceLock<Option<Translated>>>>,
-        > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-        let slot: &'static OnceLock<Option<Translated>> = {
-            let mut map = UNPROMOTED.lock().unwrap_or_else(|e| e.into_inner());
-            let key = (self.hash.clone(), self.stage, quad);
-            *map.entry(key).or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
-        };
+        let slot = if quad { &self.unpromoted_quad } else { &self.unpromoted };
         if let Some(t) = slot.get() {
             return t.as_ref();
         }
@@ -494,11 +495,11 @@ impl Shader {
 
     #[cold]
     #[inline(never)]
-    fn unpromoted_translated_slow(
-        &self,
-        slot: &'static OnceLock<Option<Translated>>,
+    fn unpromoted_translated_slow<'a>(
+        &'a self,
+        slot: &'a OnceLock<Option<Translated>>,
         quad: bool,
-    ) -> Option<&'static Translated> {
+    ) -> Option<&'a Translated> {
         timed(slot, || {
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = larp_tracy::zone!(
@@ -693,6 +694,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         compile_started: Default::default(),
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        unpromoted: OnceLock::new(),
+        unpromoted_quad: OnceLock::new(),
     }))
 }
 
@@ -1655,7 +1658,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock, unpromoted: OnceLock::new(), unpromoted_quad: OnceLock::new() }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

@@ -53,9 +53,11 @@ use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
-/// Words after which a stream is handed to the translating threads (384:
-/// the best of 128, 384, 1024 and 4096 at a heavy spot).
+/// Words after which a stream is first handed to the translating threads (384:
+/// fast initial wakeup), followed by `NEXT_CHUNK` (1024) for subsequent chunks
+/// on the same recording to cut `inner`/`READY` lock traffic by ~2.6x on heavy lists.
 const CHUNK: usize = 384;
+const NEXT_CHUNK: usize = 1024;
 
 fn chunk() -> usize {
     CHUNK
@@ -189,6 +191,7 @@ pub(super) struct Front {
     last_ref: usize,
     closed: bool,
     submitted: bool,
+    handed_any: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
     /// list closed): kept until the next reset, as without the deferral.
     unrecorded: Vec<Vec<u8>>,
@@ -254,6 +257,7 @@ impl Front {
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
+        self.handed_any = false;
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
@@ -265,7 +269,8 @@ impl Front {
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= chunk() {
+        let limit = if self.handed_any { NEXT_CHUNK } else { chunk() };
+        if self.words.len() >= limit {
             self.hand_over();
         }
     }
@@ -288,7 +293,8 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= chunk() {
+        let limit = if self.handed_any { NEXT_CHUNK } else { chunk() };
+        if self.words.len() >= limit {
             self.hand_over();
         }
     }
@@ -298,6 +304,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
+        self.handed_any = true;
         // Closed fronts will not record again until `begin()`; leave them empty
         // instead of holding a warm 5 KiB chunk buffer idle on every closed list.
         let words = if self.closed {
