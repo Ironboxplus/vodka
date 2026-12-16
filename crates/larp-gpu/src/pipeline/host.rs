@@ -609,7 +609,7 @@ pub(crate) struct Stage {
     /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
     pub(crate) fallback: bool,
     /// Whether it runs its translation with nothing promoted and no
-    /// replacement (`Shader::unpromoted_translated`) for the NVIDIA sun-tile
+    /// replacement (`Shader::unpromoted_translated`) for the sun-tile
     /// guard or a pipeline layout fallback.
     pub(crate) lean: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
@@ -965,12 +965,13 @@ pub(crate) struct HostPipeline {
 }
 
 /// The sun-tile depth pass and classifier can misclassify whole 16x16 tiles
-/// with promoted bindings on NVIDIA Ada. Select the unpromoted translation
-/// before building both the binding plan and the PSO. Shader hashes are
-/// stored as lowercase BLAKE3 prefixes by `shared_shader`.
-pub(crate) fn nvidia_lean_compute_guard(shaders: &[Arc<Shader>], host_nvidia: bool) -> bool {
+/// with promoted bindings across GPU vendors (#2206, #2436, #2516). Select
+/// the unpromoted translation before building both the binding plan and the
+/// PSO. Shader hashes are stored as lowercase BLAKE3 prefixes by
+/// `shared_shader`.
+pub(crate) fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>]) -> bool {
     const SUN_TILE_HASHES: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
-    host_nvidia && matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
+    matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
 }
 
 // #2396 / PR #2749: 948 graphics-stage character/clothing/plate/material shaders
@@ -1017,10 +1018,10 @@ pub(crate) fn nvidia_material_guard_matches(shaders: &[Arc<Shader>]) -> bool {
 }
 
 fn use_lean_bindings(shaders: &[Arc<Shader>], host_nvidia: bool, materials: bool) -> bool {
-    if nvidia_lean_compute_guard(shaders, host_nvidia) {
+    if sun_tile_lean_compute_guard(shaders) {
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
-            tracing::info!(?shaders, "v0.7.3 NVIDIA sun-tile guard active: using unpromoted bindings");
+            tracing::info!(?shaders, "sun-tile guard active: using unpromoted bindings");
         });
         return true;
     }
@@ -2493,25 +2494,25 @@ mod tests {
     }
 
     #[test]
-    fn sun_tile_compute_guard_only_applies_on_nvidia() {
+    fn sun_tile_compute_guard_applies_across_vendors() {
         for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
             let shaders = [guard_shader("compute", hash)];
-            for materials in [false, true] {
-                assert!(use_lean_bindings(&shaders, true, materials));
-                assert!(!use_lean_bindings(&shaders, false, materials));
+            assert!(sun_tile_lean_compute_guard(&shaders));
+            for host_nvidia in [false, true] {
+                for materials in [false, true] {
+                    assert!(use_lean_bindings(&shaders, host_nvidia, materials));
+                }
             }
         }
     }
 
     #[test]
     fn sun_tile_compute_guard_excludes_other_pipelines() {
-        for nvidia in [false, true] {
-            let other = [guard_shader("compute", "2f03a2df10503cee")];
-            assert!(!nvidia_lean_compute_guard(&other, nvidia));
-            for stage in ["vertex", "pixel", "mesh"] {
-                for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
-                    assert!(!nvidia_lean_compute_guard(&[guard_shader(stage, hash)], nvidia));
-                }
+        let other = [guard_shader("compute", "2f03a2df10503cee")];
+        assert!(!sun_tile_lean_compute_guard(&other));
+        for stage in ["vertex", "pixel", "mesh"] {
+            for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
+                assert!(!sun_tile_lean_compute_guard(&[guard_shader(stage, hash)]));
             }
         }
     }
