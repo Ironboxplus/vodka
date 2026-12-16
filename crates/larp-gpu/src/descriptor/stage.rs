@@ -3529,7 +3529,7 @@ mod tests {
 
         let token = Box::new(1u8);
         let resource = std::ptr::from_ref(token.as_ref()) as usize;
-        let [idx, generation] = super::super::VIEWS.lock().unwrap().entry(View::Shader(resource, None));
+        let [idx, generation] = super::super::VIEWS.write().unwrap().entry(View::Shader(resource, None));
         // The alias pool needs these keys before resource release calls forget.
         let key = u64::from(generation) << 32 | u64::from(idx);
         assert_eq!(super::super::pool_view_keys(resource), [key]);
@@ -3552,7 +3552,7 @@ mod tests {
             // while release retires the staged entry.
             let table_unlocked = loop {
                 if super::super::ended_count() != old_count
-                    && let Ok(views) = super::super::VIEWS.try_lock()
+                    && let Ok(views) = super::super::VIEWS.try_read()
                 {
                     break views.list[idx as usize].1 != generation;
                 }
