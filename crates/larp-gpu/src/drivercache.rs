@@ -480,7 +480,14 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         PRESSURE_CHECK.store(adaptive, Ordering::Relaxed);
     }
     if proactive {
-        bursts.wait(None, || inspect(None, false));
+        const LOW_RAM_RETRIM_EVERY: Duration = Duration::from_secs(60);
+        loop {
+            bursts.wait(Some(Instant::now() + LOW_RAM_RETRIM_EVERY), || inspect(None, false));
+            if trim && crate::heaps::low_ram() {
+                RETRIM.store(true, Ordering::Relaxed);
+                inspect(None, false);
+            }
+        }
     }
 }
 

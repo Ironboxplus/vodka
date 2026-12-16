@@ -349,6 +349,65 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
     }
 }
 
+/// Selects the highest allowed logical processor (secondary SMT sibling when
+/// SMT is active) on the last `1..=3` physical cores for soft background hints.
+/// Returns an empty list on CPUs with fewer than 4 physical cores.
+fn background_ideal_cpus(cores: &[(u8, u64)], allowed: u64) -> Vec<u32> {
+    if cores.len() < 4 || allowed == 0 {
+        return Vec::new();
+    }
+    let tail = (cores.len() / 2).clamp(1, 3);
+    let mut cpus = Vec::with_capacity(tail);
+    for &(_, siblings) in cores.iter().rev().take(tail) {
+        let usable = siblings & allowed;
+        if usable != 0 {
+            cpus.push(63u32 - usable.leading_zeros());
+        }
+    }
+    cpus
+}
+
+/// Applies a soft `SetThreadIdealProcessor` hint for background DirectStorage
+/// workers on uniform SMT CPUs (e.g. 6C/12T or 8C/16T where
+/// [`background_ecores_mask`] is `None`).
+///
+/// Steers background I/O and decompression toward the secondary SMT siblings of
+/// the last physical cores without restricting thread affinity masks, so no
+/// core sits idle under load while early physical cores stay cleaner for the
+/// title's main, submit, and audio threads.
+pub(crate) fn prefer_background_ideal_core(worker_idx: usize) {
+    if mode() == Mode::Free || background_ecores_mask().is_some() {
+        return;
+    }
+    static TARGETS: OnceLock<Vec<u32>> = OnceLock::new();
+    let targets = TARGETS.get_or_init(|| {
+        let Ok(cores) = classed_cores() else {
+            return Vec::new();
+        };
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return Vec::new();
+        }
+        let cpus = background_ideal_cpus(&cores, allowed as u64);
+        if !cpus.is_empty() {
+            let mask = cpus.iter().fold(0u64, |acc, &cpu| acc | (1u64 << cpu));
+            tracing::info!(
+                cpus = listed(mask),
+                "thread placement: background DirectStorage workers prefer tail SMT siblings (SetThreadIdealProcessor)"
+            );
+        }
+        cpus
+    });
+    if targets.is_empty() {
+        return;
+    }
+    let cpu = targets[worker_idx % targets.len()];
+    let set_ideal = host!("kernel32.dll", "SetThreadIdealProcessor": extern "system" fn(*mut c_void, u32) -> u32);
+    let _ = set_ideal(current_thread(), cpu);
+}
+
 #[derive(Clone, Copy, Default)]
 struct Placement {
     bound: Option<usize>,
@@ -1416,5 +1475,32 @@ pub(crate) mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn background_ideal_cpus_picks_tail_smt_siblings_within_allowed_mask() {
+        use super::background_ideal_cpus;
+        // 6C/12T uniform SMT (e.g. i5-10400F / Ryzen 5 5600X): last 3 secondary siblings.
+        let six_core: Vec<(u8, u64)> = (0..6).map(|c| (0, 0b11u64 << (c * 2))).collect();
+        assert_eq!(background_ideal_cpus(&six_core, (1u64 << 12) - 1), vec![11, 9, 7]);
+
+        // 4C/8T uniform SMT: tail clamps to half the physical cores (last 2 secondary siblings).
+        let four_core: Vec<(u8, u64)> = (0..4).map(|c| (0, 0b11u64 << (c * 2))).collect();
+        assert_eq!(background_ideal_cpus(&four_core, (1u64 << 8) - 1), vec![7, 5]);
+
+        // 8C/16T uniform SMT: tail caps at 3.
+        let eight_core: Vec<(u8, u64)> = (0..8).map(|c| (0, 0b11u64 << (c * 2))).collect();
+        assert_eq!(background_ideal_cpus(&eight_core, (1u64 << 16) - 1), vec![15, 13, 11]);
+
+        // Restricted process affinity mask never emits disallowed logical processors.
+        let primary_only = 0b01_01_01_01_01_01u64;
+        assert_eq!(background_ideal_cpus(&six_core, primary_only), vec![10, 8, 6]);
+        let core5_disabled = ((1u64 << 12) - 1) & !(0b11u64 << 10);
+        assert_eq!(background_ideal_cpus(&six_core, core5_disabled), vec![9, 7]);
+
+        // Fewer than 4 physical cores or empty affinity skips hinting.
+        let two_core = vec![(0, 0b11u64), (0, 0b1100u64)];
+        assert!(background_ideal_cpus(&two_core, 0b1111).is_empty());
+        assert!(background_ideal_cpus(&six_core, 0).is_empty());
     }
 }

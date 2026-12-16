@@ -557,7 +557,8 @@ fn stream() -> Arc<StreamPressure> {
 // shedding + worker capping retaining ~400 MB extra RT/Bind VRAM and costing
 // 3-4% city FPS, while default off delivers +7.15% fast-drive FPS and -41%
 // severe hitches from the rest of the #1896 fixes.
-fn stream_enabled() -> bool {
+/// Whether readers and translators use DirectStorage queue pressure.
+pub fn stream_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| opt_in_flag(std::env::var("LARP_THIN_STREAM_YIELD").ok().as_deref()))
 }

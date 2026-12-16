@@ -298,7 +298,6 @@ thread_local! {
 }
 
 struct File {
-    generation: u64,
     file: std::fs::File,
     // FILE_SHARE_READ excludes writers for this open. Keep the length off
     // the workers' hot path along with the store's file identity.
@@ -313,13 +312,14 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    // Drop the handles before reclaiming decoded blocks for this open.
+    generation: inflate_cache::Generation,
 }
 
 impl File {
     fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
-        static NEXT_OPEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
-            generation: NEXT_OPEN.fetch_add(1, Ordering::Relaxed),
+            generation: inflate_cache::Generation::new(),
             length: file.metadata().ok().map(|m| m.len()),
             file,
             slots: OnceLock::new(),
@@ -778,6 +778,7 @@ fn set_worker_priority(priority: i32, burst: bool) -> bool {
 /// Run the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
     crate::modules::placement::bind_background_ecores(true);
+    crate::modules::placement::prefer_background_ideal_core(reader);
     static PRIORITY: OnceLock<(i32, bool)> = OnceLock::new();
     let (primary, auto) = *PRIORITY.get_or_init(|| {
         let asked = std::env::var("LARP_DSTORAGE_PRIORITY").ok();
@@ -983,7 +984,7 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
-        let (_, stream_yield) = self.publish_pressure();
+        let stream_yield = self.publish_pressure().is_some();
         Some(Job {
             lane: id,
             seq,
@@ -1059,14 +1060,19 @@ impl Lanes {
         batch.limit = lane.room();
         drop(batch);
         lane.flush();
-        stats::depth(self.publish_pressure().0);
+        let depth = self.publish_pressure();
+        if cfg!(feature = "diagnostics") {
+            stats::depth(depth.unwrap_or_else(|| self.lanes.values().map(|l| l.reads.len()).sum()));
+        }
     }
 
-    // The scheduler lock already serializes lane fronts. Publish only scalars,
-    // never call into the GPU device or take a second queue lock here.
-    // Return queue depth and the GPU scheduler's cached opt-in together so
-    // readers and translators always use the same streaming policy.
-    fn publish_pressure(&self) -> (usize, bool) {
+    // Only scan lane fronts under the scheduler lock when translators use
+    // pressure. Some(0) publishes an empty queue and still enables reader
+    // boosts for the last request. None means stream yielding is disabled.
+    fn publish_pressure(&self) -> Option<usize> {
+        if !larp_gpu::list::dstorage_pressure_enabled() {
+            return None;
+        }
         let mut waiting = 0;
         let mut oldest = None;
         let mut urgent = false;
@@ -1077,8 +1083,8 @@ impl Lanes {
                 urgent |= lane.class >= 2;
             }
         }
-        let enabled = larp_gpu::list::update_dstorage_pressure(waiting, oldest, urgent);
-        (waiting, enabled)
+        larp_gpu::list::update_dstorage_pressure(waiting, oldest, urgent);
+        Some(waiting)
     }
 }
 
@@ -2256,6 +2262,36 @@ mod queue_tests {
             .unsubmitted.lock().unwrap().commands
             .push(Command::Read(QueuedRequest::new(test_req(source_size, ZLIB)), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn pressure_publication_distinguishes_a_drained_queue_from_disabled_yielding() {
+        let enabled = larp_gpu::list::dstorage_pressure_enabled();
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.insert(2, Lane::new(1, 8));
+        push_read(&mut lanes, 1, 4096);
+        push_read(&mut lanes, 2, 4096);
+        assert_eq!(lanes.publish_pressure(), enabled.then_some(2));
+
+        let first = lanes.start().unwrap();
+        assert_eq!(lanes.publish_pressure(), enabled.then_some(1));
+        lanes.finish(&first, Ok(()));
+        // Age the remaining request without sleeping or relying on lane order.
+        for lane in lanes.lanes.values_mut() {
+            if let Some((_, _, submitted, _)) = lane.reads.front_mut() {
+                submitted.at -= Duration::from_millis(40);
+            }
+        }
+        let last = lanes.start().unwrap();
+        let expected = if enabled {
+            ReadBoost::Urgent
+        } else {
+            ReadBoost::Normal
+        };
+        assert_eq!(last.boost, expected);
+        assert_eq!(lanes.publish_pressure(), enabled.then_some(0));
+        lanes.finish(&last, Ok(()));
     }
 
     #[test]

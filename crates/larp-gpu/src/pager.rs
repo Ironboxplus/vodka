@@ -135,12 +135,30 @@ fn warm_cap_for_headroom(headroom: Option<u64>) -> u64 {
     }
 }
 
+// Keep the pre-0.7.4 default on small hosts. Plenty of commit headroom
+// (e.g. a large page file) does not imply plenty of physical RAM.
+fn warm_limit(explicit_mb: Option<u64>, physical_bytes: Option<u64>) -> u64 {
+    match explicit_mb {
+        Some(mb) => mb.saturating_mul(1 << 20),
+        None if physical_bytes.is_some_and(|n| n <= 16 << 30) => 64 << 20,
+        None => WARM_CAP_NORMAL,
+    }
+}
+
 fn configured_warm_cap() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
     static LIMIT: OnceLock<u64> = OnceLock::new();
     *LIMIT.get_or_init(|| {
-        std::env::var("LARP_ARENA_KEEP").ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(WARM_CAP_NORMAL, |mb| mb.saturating_mul(1 << 20))
+        let explicit = std::env::var("LARP_ARENA_KEEP").ok().and_then(|v| v.trim().parse().ok());
+        let mut status = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: dwLength describes the writable structure. Sample once, outside the pager locks.
+        let physical = (unsafe { GlobalMemoryStatusEx(&mut status) } != 0)
+            .then_some(status.ullTotalPhys);
+        warm_limit(explicit, physical)
     })
 }
 
@@ -2553,6 +2571,69 @@ mod tests {
 
     fn map_dest(map: &[u8; 40]) -> usize {
         u64::from_le_bytes(map[24..32].try_into().expect("destination slice is 8 bytes")) as usize
+    }
+
+    #[test]
+    fn small_hosts_keep_a_smaller_warm_pool_unless_overridden() {
+        let small = Some(16 << 30);
+        assert_eq!(warm_limit(None, Some(8 << 30)), 64 << 20);
+        assert_eq!(warm_limit(None, small), 64 << 20);
+        assert_eq!(warm_limit(None, Some((16 << 30) + 1)), WARM_CAP_NORMAL);
+        assert_eq!(warm_limit(None, None), WARM_CAP_NORMAL);
+        for mb in [0, 32, 256, 512] {
+            assert_eq!(warm_limit(Some(mb), small), mb << 20);
+        }
+        assert_eq!(warm_limit(Some(u64::MAX), small), u64::MAX);
+    }
+
+    #[test]
+    fn small_host_configured_cap_reads_windows_memory_and_override() {
+        use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+
+        // The limit is cached for the process. Give each case a fresh OnceLock
+        // without changing the environment of other tests.
+        const EXPECTED: &str = "TEST_EXPECTED_WARM_CAP";
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            assert_eq!(configured_warm_cap(), expected.parse::<u64>().unwrap());
+            return;
+        }
+
+        // Check the production GlobalMemoryStatusEx path against a separate
+        // Windows source of total RAM, independent of free RAM and page files.
+        let mut info = PERFORMANCE_INFORMATION::default();
+        let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
+        // SAFETY: info is writable and size is its size in bytes.
+        assert_ne!(unsafe { GetPerformanceInfo(&mut info, size) }, 0);
+        let bytes = info.PhysicalTotal as u64 * info.PageSize as u64;
+        assert!(bytes > 0);
+        let default = if bytes <= 16 << 30 { 64 << 20 } else { WARM_CAP_NORMAL };
+        for (setting, expected) in [(None, default), (Some("invalid"), default), (Some(" 32 "), 32 << 20)] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", std::thread::current().name().unwrap()])
+                .env(EXPECTED, expected.to_string())
+                .env_remove("LARP_ARENA_KEEP");
+            if let Some(value) = setting {
+                child.env("LARP_ARENA_KEEP", value);
+            }
+            assert!(child.status().unwrap().success(), "LARP_ARENA_KEEP={setting:?}");
+        }
+    }
+
+    #[test]
+    fn small_host_evicts_pages_above_64_mib_even_with_plenty_of_commit() {
+        let mut pool = WarmPool::default();
+        let mut pending = Vec::new();
+        // Two 64 MiB blocks, oldest first.
+        pool.push(0, 10, 1024);
+        pool.push(1024, 10, 1024);
+        let limit = warm_limit(None, Some(16 << 30));
+        pool.evict_over(warm_cap_for_headroom(Some(15 << 30)).min(limit), &mut pending);
+        assert_eq!(pool.bytes, 64 << 20);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].page, 0);
+        pool.evict_over(warm_cap_for_headroom(Some(1 << 30)).min(limit), &mut pending);
+        assert_eq!(pool.bytes, 0);
+        assert_eq!(pending.len(), 2);
     }
 
     #[test]
