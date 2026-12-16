@@ -788,7 +788,8 @@ pub(crate) fn low_ram_host() -> bool {
         // SAFETY: plain data filled by GlobalMemoryStatusEx.
         let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
         m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-        unsafe { GlobalMemoryStatusEx(&mut m) != 0 } && m.ullTotalPhys <= (17u64 << 30)
+        let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+        ok && m.ullTotalPhys <= (17u64 << 30)
     })
 }
 
