@@ -275,6 +275,11 @@ const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
+const CARD_MOST_TIGHT: u64 = 512 << 20;
+
+fn card_most() -> u64 {
+    if crate::cardmem::tight_budget() { CARD_MOST_TIGHT } else { CARD_MOST }
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -323,7 +328,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_most());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -372,6 +377,11 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+const WINDOW_MAPPED_MOST_TIGHT: u64 = 1024 << 20;
+
+fn window_mapped_most() -> u64 {
+    if crate::cardmem::tight_budget() { WINDOW_MAPPED_MOST_TIGHT } else { WINDOW_MAPPED_MOST }
+}
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -435,7 +445,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > window_mapped_most() {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -5389,7 +5399,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
         // Most asks find the buffer's copy made and its class as it was:
         // under the read lock, which all recording threads share. Else what
         // to make is decided there.
-        let (key, seen, plan) = {
+        let (key, mut seen, mut plan) = {
             let map = buffers();
             let Some((key, entry, from)) = holding_entry(&map, address, end) else {
                 return Ok(missed(map, address, end, len));
@@ -5448,7 +5458,17 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
             (key, Seen::of(entry), plan)
         };
         let bytes = seen.end - key.0;
-        // Made with no lock held.
+        // Made with no lock held. Respect the card placement line for buffer
+        // objects too so `Pool::Copies` cannot keep growing past the VRAM
+        // budget on 8 GB GPUs and starve `Streamed` textures into level=4.
+        if let Plan::Uploaded(ref object) = plan {
+            let size = bytes.next_multiple_of(1 << 16);
+            if !crate::cardmem::may_place(size) {
+                object.leave(crate::bufobj::Leave::CardRoom);
+                seen.in_class = false;
+                plan = Plan::Mirrored;
+            }
+        }
         let needs_card = matches!(plan, Plan::Uploaded(_) | Plan::Owned);
         let candidate = match plan {
             Plan::Uploaded(object) => Shadow::uploaded_copy(object).map(Arc::new),
@@ -6161,12 +6181,12 @@ fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
 pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
     let (start, len) = copy.span();
     let replacement = if copy.window {
-        if MAPPED[0].load(Ordering::Relaxed) + bytes > WINDOW_MAPPED_MOST {
+        if MAPPED[0].load(Ordering::Relaxed) + bytes > window_mapped_most() {
             return false;
         }
         window_mirror(start, len, true)
     } else {
-        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > CARD_MOST {
+        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > card_most() {
             return false;
         }
         mirrored(start, len, true)
@@ -6289,7 +6309,7 @@ mod idle_sweep_tests {
 
     #[test]
     fn eligibility_is_locked_and_retirement_uses_one_unlocked_batch() {
-        for (available, expected_ms) in [(None, 10_000), (Some(0), 2_000), (Some(3 << 30), 5_000)] {
+        for (available, expected_ms) in [(None, 10_000), (Some(0), 500), (Some(1 << 30), 2_000), (Some(3 << 30), 5_000)] {
             let loose = RwLock::new(BTreeMap::from([
                 ((1, 4), Arc::new(4)),
                 ((2, 8), Arc::new(8)),

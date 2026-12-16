@@ -780,6 +780,18 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// True on hosts with <= 16 GiB installed physical RAM (cached once).
+pub(crate) fn low_ram_host() -> bool {
+    static LOW: OnceLock<bool> = OnceLock::new();
+    *LOW.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain data filled by GlobalMemoryStatusEx.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        unsafe { GlobalMemoryStatusEx(&mut m) != 0 } && m.ullTotalPhys <= (17u64 << 30)
+    })
+}
+
 /// The commit headroom on the host in bytes: the memory the system could
 /// still hand out before the commit limit (RAM plus the pagefile) is
 /// reached (`GlobalMemoryStatusEx`'s `ullAvailPageFile`). The other half
@@ -810,7 +822,11 @@ static SHADOW_RAM_LOW: AtomicBool = AtomicBool::new(false);
 /// so the gate can reopen. A failed query leaves placement unrestricted.
 pub(crate) fn sample_shadow_ram(have_windows: bool) -> Option<u64> {
     static FLOOR: OnceLock<u64> = OnceLock::new();
-    let floor = *FLOOR.get_or_init(|| host_ram_floor_mb(std::env::var("LARP_HOST_RAM_FLOOR_MB").ok().as_deref()));
+    let floor = *FLOOR.get_or_init(|| match std::env::var("LARP_HOST_RAM_FLOOR_MB").ok() {
+        Some(v) => host_ram_floor_mb(Some(&v)),
+        None if low_ram_host() => 1536,
+        None => 0,
+    });
     update_shadow_ram(&SHADOW_RAM_LOW, floor, have_windows, available_physical_ram)
 }
 
@@ -876,16 +892,19 @@ mod host_ram_tests {
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
 /// shadows), scaled down
-/// when free physical RAM is low. Never returns less than 2,000 ms.
+/// when free physical RAM is low. Never returns less than 500 ms.
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     const NORMAL_MS: u64 = 10_000;
     const MODERATE_MS: u64 = 5_000;
     const HIGH_MS: u64 = 2_000;
+    const CRITICAL_MS: u64 = 500;
     let Some(avail) = avail_phys else {
         return NORMAL_MS;
     };
-    if avail < 2 * GIB {
+    if avail < GIB {
+        CRITICAL_MS
+    } else if avail < 2 * GIB {
         HIGH_MS
     } else if avail < 4 * GIB {
         MODERATE_MS

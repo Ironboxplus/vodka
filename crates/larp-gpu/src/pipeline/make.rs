@@ -108,7 +108,11 @@ fn preload_no_depth_mode() -> PreloadNoDepthMode {
     static MODE: OnceLock<PreloadNoDepthMode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let env = std::env::var("LARP_PRELOAD_NO_DEPTH").ok();
-        let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());
+        let mode = match env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => parse_preload_no_depth_mode(Some(raw), crate::host::on_wine()),
+            None if total_ram_gib().is_some_and(|g| g <= 16) => PreloadNoDepthMode::Drawn,
+            None => parse_preload_no_depth_mode(None, crate::host::on_wine()),
+        };
         tracing::info!(?mode, "pipelines: graphics_no_depth startup preload mode");
         mode
     })

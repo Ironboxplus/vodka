@@ -78,7 +78,8 @@ pub(super) fn sweep() {
     if objects.is_empty() {
         return;
     }
-    let tag = super::started().saturating_add(lag());
+    let extra = if crate::heaps::low_ram() { lag().min(16) } else { lag() };
+    let tag = super::started().saturating_add(extra);
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     pending.push_back(Deferred { tag, objects });
     HAS_PENDING.store(true, Release);

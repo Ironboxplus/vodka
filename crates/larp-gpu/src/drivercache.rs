@@ -7,7 +7,7 @@ use windows_sys::Win32::System::Memory::WIN32_MEMORY_REGION_INFORMATION;
 
 /// Scheduled looks, independent of uncached pipeline notifications.
 const LOOKS: u32 = 5;
-const PIECE: usize = 64 << 20;
+const PIECE: usize = 16 << 20;
 const PAGE: usize = 4096;
 
 // Advisory only. The pipeline queue always has its own deadline and never
@@ -342,13 +342,13 @@ pub(crate) fn warm_at_startup() {
 
 fn run(schedule: Schedule, mut adaptive: bool) {
     use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
     };
-    // SAFETY: sets the priority of this background maintenance worker to IDLE
-    // so VirtualQuery / VirtualUnlock address-space walks never preempt title
-    // or D3D12 threads on 6C/12T CPUs.
+    // SAFETY: BELOW_NORMAL (not IDLE) prevents kernel AddressCreationLock /
+    // WorkingSet pushlock priority inversion during VirtualUnlock while staying
+    // below normal/ABOVE_NORMAL title and render threads.
     unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
     let trim = schedule != Schedule::Report;
     let every = schedule.interval();
@@ -481,13 +481,9 @@ fn run(schedule: Schedule, mut adaptive: bool) {
     }
     if proactive {
         const LOW_RAM_RETRIM_EVERY: Duration = Duration::from_secs(60);
-        const RETRIM_PHYS_FLOOR: u64 = 1 << 30; // 1 GiB
         loop {
             bursts.wait(Some(Instant::now() + LOW_RAM_RETRIM_EVERY), || inspect(None, false));
-            if trim
-                && crate::host::available_physical_ram()
-                    .is_some_and(|phys| phys < RETRIM_PHYS_FLOOR)
-            {
+            if trim && crate::heaps::low_ram() {
                 RETRIM.store(true, Ordering::Relaxed);
                 inspect(None, false);
             }
@@ -759,7 +755,7 @@ fn resident(base: usize, len: usize) -> u64 {
 }
 
 /// Takes `[base, base + len)` out of the working set, [`PIECE`] bytes at a
-/// time with 2 ms between, each piece only while the range is still that
+/// time with 1 ms between, each piece only while the range is still that
 /// view. Returns the pieces skipped (must be 0).
 fn take_out(view: &CacheView) -> u64 {
     use windows_sys::Win32::System::Memory::VirtualUnlock;
@@ -781,7 +777,7 @@ fn take_out(view: &CacheView) -> u64 {
         // taken the pages out of the working set.
         unsafe { VirtualUnlock(at as *const _, n) };
         at += n;
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(1));
     }
     skipped
 }
@@ -1056,7 +1052,7 @@ mod tests {
         fake.RegionSize = len;
         fake.Anonymous.Flags = 1;
         assert_eq!(allocation_span(base, &fake), Some((end, false)));
-        assert_eq!(len / PIECE, 256);
+        assert_eq!(len / PIECE, 1024);
         for at in (base..end).step_by(PIECE) {
             assert!(covers_piece(&view, at, at + PIECE - 1, &info));
         }

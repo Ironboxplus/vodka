@@ -124,6 +124,9 @@ static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), 
 
 /// About fifteen seconds for an allocator reset every frame at 40 FPS.
 const RETIRE_AFTER_WINE: u32 = 600;
+/// About 30-40 seconds on <= 16 GiB native Windows hosts so NVIDIA command-list
+/// driver commit shrinks after heavy scenes (rate-limited to 1/frame).
+const RETIRE_AFTER_LOW_RAM: u32 = 1200;
 
 fn retirement_limit(asked: Option<&str>, wine: bool) -> u32 {
     asked.and_then(|s| s.trim().parse().ok()).unwrap_or(if wine { RETIRE_AFTER_WINE } else { 0 })
@@ -134,7 +137,12 @@ fn retire_after() -> u32 {
     static AFTER: OnceLock<u32> = OnceLock::new();
     *AFTER.get_or_init(|| {
         let asked = std::env::var("LARP_ALLOCATOR_RESETS").ok();
-        let after = retirement_limit(asked.as_deref(), crate::host::on_wine());
+        let wine = crate::host::on_wine();
+        let after = match asked.as_deref() {
+            Some(s) => retirement_limit(Some(s), wine),
+            None if !wine && crate::host::low_ram_host() => RETIRE_AFTER_LOW_RAM,
+            None => retirement_limit(None, wine),
+        };
         if after != 0 {
             tracing::info!(
                 "command allocators: each is released after {after} resets, one a frame at most, so the host driver \

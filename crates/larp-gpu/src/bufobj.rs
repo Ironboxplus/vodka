@@ -135,9 +135,12 @@ pub(crate) enum Leave {
     /// A write of the layer's into its title memory (a copy-back of a
     /// mirrored copy over it, a title copy done in title memory).
     LayerWrite = 4,
+    /// Card memory placement budget exhausted; fall back to a mirrored copy
+    /// so `Pool::Copies` does not crowd streamed textures on 8 GB GPUs.
+    CardRoom = 5,
 }
 
-const LEAVES: usize = 4;
+const LEAVES: usize = 5;
 
 #[cfg(feature = "diagnostics")]
 const LEAVE_WORDS: [&str; LEAVES] = [
@@ -145,6 +148,7 @@ const LEAVE_WORDS: [&str; LEAVES] = [
     "shader writes declared",
     "a copy's destination",
     "a write of the layer's",
+    "card memory room",
 ];
 
 /// A buffer object of the class (or one that left it).
