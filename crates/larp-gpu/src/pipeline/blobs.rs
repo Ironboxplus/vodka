@@ -230,6 +230,8 @@ pub(crate) fn prepare_host() {
 /// Host pipelines made, and created from their blobs, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+/// The subset of successful loads that read a validated blob from disk.
+pub(super) static DISK_LOADED: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline creations running now: thread, what (load, make), the
 /// pipeline, and since when (`crate::host::now_us`).
@@ -281,8 +283,7 @@ impl Drop for Call {
 /// For the report when the host device is removed: the pipeline creations
 /// running at that moment.
 pub(crate) fn removal_note() -> String {
-    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
-    describe_calls(&calls, 0)
+    stall_snapshot(&CALLS)
 }
 
 /// The progress thread must not wait on a worker or format under its lock.
@@ -515,15 +516,13 @@ pub(crate) fn passed_over() -> bool {
 }
 
 /// Record the name once for the manifest and check the cache when warming.
-/// A compute pipeline normally needs its host object and skips the manifest,
-/// except during offline prewarming (`is_offline_prewarm`) where only blobs
-/// are built and cached on disk.
+/// A compute pipeline always needs its host object and never uses the manifest.
 fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
-    if kind == "compute" && !super::make::is_offline_prewarm() {
+    if kind == "compute" {
         return false;
     }
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && on_disk(name) {
+    if WARMING.get().0 && !super::make::is_offline_prewarm() && on_disk(name) {
         WARMING.set((true, true));
         return true;
     }
@@ -543,23 +542,17 @@ pub(crate) fn on_disk(name: &str) -> bool {
     std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
 }
 
-/// Keep the original allocation alive until the driver's creation call returns.
-/// Only disk entries include the cache header.
-enum CachedBlob {
-    Disk(Vec<u8>),
-    Pending(Arc<[u8]>),
+#[derive(Clone, Copy)]
+enum BlobSource {
+    Queued,
+    Disk,
 }
 
-impl CachedBlob {
-    fn from_disk(entry: Vec<u8>) -> Option<Self> {
-        validated_payload(&entry)?;
-        Some(Self::Disk(entry))
-    }
-
-    fn payload(&self) -> &[u8] {
-        match self {
-            Self::Disk(entry) => &entry[HEADER..],
-            Self::Pending(blob) => blob,
+impl BlobSource {
+    fn accepted(self, loaded: &AtomicU64, disk_loaded: &AtomicU64) {
+        loaded.fetch_add(1, Relaxed);
+        if matches!(self, Self::Disk) {
+            disk_loaded.fetch_add(1, Relaxed);
         }
     }
 }
@@ -567,7 +560,7 @@ impl CachedBlob {
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(CachedBlob),
+    Blob(Arc<[u8]>, BlobSource),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -577,7 +570,7 @@ enum Found {
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(CachedBlob::Pending(blob.clone()));
+        return Found::Blob(blob.clone(), BlobSource::Queued);
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -586,7 +579,8 @@ fn read(name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => CachedBlob::from_disk(bytes).map_or(Found::Damaged, Found::Blob),
+        Ok(bytes) => validated_payload(&bytes)
+            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload), BlobSource::Disk)),
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -769,18 +763,17 @@ pub(super) fn pipeline(
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
-        Found::Blob(blob) => {
-            let payload = blob.payload();
+        Found::Blob(blob, source) => {
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Attempt { name, cached: Some(payload) })
+                create(Attempt { name, cached: Some(&blob) })
             };
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
-                    COUNTS.blob_bytes[kind].fetch_add(payload.len() as u64, Relaxed);
-                    LOADED.fetch_add(1, Relaxed);
+                    COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
+                    source.accepted(&LOADED, &DISK_LOADED);
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -1306,7 +1299,7 @@ pub(crate) fn end() {
     say("the end");
 }
 
-/// Waits up to 60 s for every queued pipeline blob to finish writing to disk
+/// Waits up to 60 s for the writer's queue to flush every queued blob to disk
 /// (used by offline `vodka prewarm` so zero blobs are dropped on exit).
 /// Returns the number of blobs still unwritten (0 on clean completion).
 pub(crate) fn drain_all() -> u64 {
@@ -1383,37 +1376,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cached_payload_borrows_the_original_storage() {
-        let data = b"driver bytes";
-        let mut entry = header(data).to_vec();
-        entry.extend_from_slice(data);
-        let original = entry[HEADER..].as_ptr();
-        let disk = CachedBlob::from_disk(entry).unwrap();
-        assert_eq!(disk.payload(), data);
-        assert_eq!(disk.payload().as_ptr(), original);
-
-        let queued = Arc::<[u8]>::from(data.as_slice());
-        let pending = CachedBlob::Pending(queued.clone());
-        assert_eq!(pending.payload().as_ptr(), queued.as_ptr());
-        drop(queued);
-        assert_eq!(pending.payload(), data);
+    fn queued_loads_are_not_disk_loads() {
+        let loaded = AtomicU64::new(0);
+        let disk = AtomicU64::new(0);
+        BlobSource::Queued.accepted(&loaded, &disk);
+        assert_eq!((loaded.load(Relaxed), disk.load(Relaxed)), (1, 0));
+        BlobSource::Disk.accepted(&loaded, &disk);
+        assert_eq!((loaded.load(Relaxed), disk.load(Relaxed)), (2, 1));
     }
 
     #[test]
-    fn disk_blob_rejects_invalid_entries_before_exposing_bytes() {
-        let mut entry = header(b"x").to_vec();
-        entry.push(b'x');
-        for len in 0..entry.len() {
-            assert!(CachedBlob::from_disk(entry[..len].to_vec()).is_none());
-        }
-        assert!(CachedBlob::from_disk(header(b"").to_vec()).is_none());
-        for offset in [0, 8, 16, HEADER] {
-            let mut damaged = entry.clone();
-            damaged[offset] ^= 1;
-            assert!(CachedBlob::from_disk(damaged).is_none());
-        }
-        entry.push(0);
-        assert!(CachedBlob::from_disk(entry).is_none());
+    fn rejected_queued_blob_retries_without_counting_a_load() {
+        let name = "test-refused-queued-blob";
+        let code = windows::core::HRESULT(0x8004_7a01u32 as i32);
+        let before = (LOADED.load(Relaxed), DISK_LOADED.load(Relaxed));
+        let attempts = RefCell::new(Vec::new());
+        QUEUED.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.into(), Arc::from([7u8]));
+        let source = read(name);
+        let result = pipeline(name, "compute", |attempt| {
+            attempts.borrow_mut().push(attempt.cached.map(|bytes| bytes.to_vec()));
+            Err(windows::core::Error::from(code))
+        });
+        QUEUED.lock().unwrap().as_mut().unwrap().remove(name);
+        let refused = REFUSED.lock().unwrap().remove(&code.0);
+        assert!(matches!(source, Found::Blob(_, BlobSource::Queued)));
+        assert!(result.is_err());
+        assert_eq!(refused, Some(1));
+        assert_eq!(attempts.into_inner(), [Some(vec![7]), None]);
+        assert_eq!((LOADED.load(Relaxed), DISK_LOADED.load(Relaxed)), before);
     }
 
     #[test]

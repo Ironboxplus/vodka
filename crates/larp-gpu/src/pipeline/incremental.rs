@@ -868,7 +868,7 @@ pub(crate) fn ensure_loaded() {
         return;
     };
     let env_id = super::manifest::env_identity_for_dir(dir);
-    let _ = load(dir, *crate::shader_cache::strict_build(), env_id);
+    let _ = load(dir, crate::shader_cache::strict_build(), env_id);
 }
 
 pub(crate) fn set_promote_all(all: bool) {
@@ -1065,17 +1065,17 @@ pub(crate) fn resolve_shader_build_key_with_tier(
     container: &[u8],
     variant: u8,
     force_hot: Option<bool>,
-    strict_build: impl FnOnce() -> &'static [u8; 32],
+    strict_build: impl FnOnce() -> [u8; 32],
 ) -> ([u8; 32], bool) {
     if !enabled() {
-        return (*strict_build(), false);
+        return (strict_build(), false);
     }
     if STATE.get().is_none() && crate::host::host_if_initialized().is_some() {
         ensure_loaded();
     }
     let baseline = match STATE.get() {
         Some(rt) => rt.index.lock().unwrap_or_else(|e| e.into_inner()).0.baseline_build,
-        None => *strict_build(),
+        None => strict_build(),
     };
 
     let shader_hash = container_hash64(container);
