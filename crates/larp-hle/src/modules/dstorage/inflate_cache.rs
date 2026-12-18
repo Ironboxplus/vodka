@@ -366,8 +366,8 @@ fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
     match hit {
         Some(data) => Lookup::Hit(data),
         None => {
-            if let Some(gen) = file_gen {
-                gen.remember(idx);
+            if let Some(g) = file_gen {
+                g.remember(idx);
             }
             Lookup::Miss(Miss(Some((key, limit))))
         }

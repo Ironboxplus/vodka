@@ -13564,7 +13564,7 @@ mod tests {
                         Arg::Cbv
                     ));
                     let sent = state.sent.at(compute, 0);
-                    assert_eq!(sent.kind, Arg::Cbv as u8);
+                    assert_eq!(sent.kind, Some(Arg::Cbv));
                     assert_eq!(sent.value, gpu.unwrap_or(zeros));
                     if compute {
                         commands.SetComputeRoot32BitConstant(2, i as u32, 0);
